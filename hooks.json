@@ -1,0 +1,19 @@
+{
+  "context-radar-hooks": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node --disable-warning=ExperimentalWarning ./scripts/hook-session-start.mjs",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node --disable-warning=ExperimentalWarning ./scripts/hook-session-stop.mjs",
+        "timeout": 8
+      }
+    ]
+  }
+}

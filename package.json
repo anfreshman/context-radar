@@ -1,0 +1,30 @@
+{
+  "name": "context-radar",
+  "version": "2.1.0",
+  "private": false,
+  "license": "MIT",
+  "type": "module",
+  "description": "Local-first, privacy-strict proactive personal assistant plugin for Antigravity with native side-pane cards, workspace persona, autonomous local execution loops, and cross-agent memory.",
+  "homepage": "https://github.com/anfreshman/context-radar",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/anfreshman/context-radar.git"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --disable-warning=ExperimentalWarning --test tests/*.test.ts",
+    "sync": "node --disable-warning=ExperimentalWarning scripts/sync-now.mjs",
+    "preview": "node --disable-warning=ExperimentalWarning scripts/preview-server.mjs",
+    "google:login": "node --disable-warning=ExperimentalWarning scripts/google-login.mjs"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

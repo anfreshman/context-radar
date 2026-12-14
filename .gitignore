@@ -1,0 +1,13 @@
+node_modules/
+*.log
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite*
+.env
+.env.*
+config.json
+google-tokens.json
+persona-overrides.json
+.DS_Store

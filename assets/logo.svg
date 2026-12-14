@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="radarSweep" x1="64" y1="64" x2="106" y2="26" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#3B82F6" stop-opacity="0.48"/>
+    </linearGradient>
+    <linearGradient id="ringGrad" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+  </defs>
+  <circle cx="64" cy="64" r="50" stroke="url(#ringGrad)" stroke-width="4.5" opacity="0.92"/>
+  <circle cx="64" cy="64" r="34" stroke="#3B82F6" stroke-width="2.5" stroke-dasharray="5 5" opacity="0.65"/>
+  <circle cx="64" cy="64" r="18" stroke="#06B6D4" stroke-width="2.5" opacity="0.72"/>
+  <path d="M64 64 L64 14 A50 50 0 0 1 107 39 Z" fill="url(#radarSweep)"/>
+  <line x1="64" y1="64" x2="99" y2="29" stroke="#2563EB" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="64" cy="64" r="6.5" fill="#2563EB"/>
+  <circle cx="94" cy="36" r="5.5" fill="#EF4444"/>
+  <circle cx="38" cy="45" r="4.5" fill="#10B981"/>
+  <circle cx="84" cy="86" r="4.5" fill="#F59E0B"/>
+</svg>

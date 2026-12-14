@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "radar": {
+      "command": "node",
+      "args": [
+        "--disable-warning=ExperimentalWarning",
+        "${PLUGIN_ROOT}/scripts/mcp-server.mjs",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ]
+    }
+  }
+}
