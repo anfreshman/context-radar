@@ -148,6 +148,10 @@ test("end-to-end bilingual parity: pure English in 'en' mode and pure Chinese in
       assert.equal(snapZh.locale, "zh");
       assert.match(snapZh.persona.summary, /基于本地/);
       assert.ok(snapZh.feedCards.some((c) => /[\u4e00-\u9fff]/.test(c.didSummary)));
+      const prCard = snapZh.feedCards.find((c) => c.repo === "acme/demo-agent");
+      assert.ok(prCard);
+      assert.equal(prCard.stage, "autonomous", "Actionable PR conflict must stay autonomous until locally fixed & verified");
+      assert.equal(prCard.externalAction, null);
 
       // Now switch to English WITHOUT re-syncing and verify 0 CJK leakage in English snapshot!
       const snapEn = buildDashboardSnapshot(db, dbDir, cfgEn);

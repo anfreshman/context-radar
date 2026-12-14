@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { RadarDB } from "./db.ts";
 import { formatRelativeLocale, resolveLocale, sourceTagLabel, t, type Locale } from "./i18n.ts";
 import { scoreGoalAlignment } from "./persona.ts";
@@ -28,6 +30,36 @@ export function deriveThreadSourceTags(thread: ThreadSummary, lang: Locale = "zh
   return tags.length > 0 ? tags.slice(0, 4) : [sourceTagLabel("workspace", lang)];
 }
 
+export function stripMarkdownNoise(raw: string, maxLen = 120): string {
+  const cleaned = String(raw ?? "")
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<!--[\s\S]*$/g, " ")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/(?:^|[\s「"'(])#{1,6}\s+/g, (m) => (m.startsWith("#") ? " " : m[0]))
+    .replace(/[*_~`>|]/g, " ")
+    .replace(/^\s*[-+]\s+/gm, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleanText(cleaned, maxLen);
+}
+
+function formatPrStatusFromMeta(meta: Record<string, unknown>, lang: Locale): string {
+  const hints: string[] = [];
+  if (meta.reviewDecision === "CHANGES_REQUESTED") hints.push(t(lang, "需按 Review 修改", "Changes requested"));
+  if (meta.reviewDecision === "APPROVED") hints.push(t(lang, "已 Approved", "Approved"));
+  if (meta.mergeStateStatus === "DIRTY") hints.push(t(lang, "存在合并冲突", "Merge conflict"));
+  const failed = Number(meta.failedCheckCount ?? 0);
+  if (failed > 0) hints.push(t(lang, `CI 失败 ${failed} 项`, `${failed} failing CI check(s)`));
+  if (meta.isDraft) hints.push("Draft");
+  const labels = Array.isArray(meta.labels) ? meta.labels.map(String).filter(Boolean) : [];
+  if (labels.length > 0 && hints.length < 2) {
+    hints.push(`${t(lang, "标签", "Labels")}: ${labels.slice(0, 2).join(", ")}`);
+  }
+  return hints.length > 0 ? hints.join(" · ") : t(lang, "等待评审", "Awaiting review");
+}
+
 export function deriveDidAndStopped(thread: ThreadSummary, lang: Locale = "zh"): { didSummary: string; stoppedAt: string } {
   const now = Date.now();
   const topPr = thread.signals.find((s) => s.ecosystem === "github" && (s.kind === "pr" || s.kind === "review"));
@@ -54,6 +86,7 @@ export function deriveDidAndStopped(thread: ThreadSummary, lang: Locale = "zh"):
     const meta = topPr.rawMeta ?? {};
     const prRef = topPr.sourceRef || thread.repo;
     const hName = latestSess ? sourceTagLabel(latestSess.harness, lang) : "";
+    const prStatusText = formatPrStatusFromMeta(meta, lang);
     didSummary = latestSess
       ? t(
           lang,
@@ -62,36 +95,41 @@ export function deriveDidAndStopped(thread: ThreadSummary, lang: Locale = "zh"):
         )
       : t(
           lang,
-          `已提交并追踪 ${prRef}（${cleanText(topPr.summary, 64)}）`,
-          `Tracking ${prRef} (${cleanText(topPr.summary, 64)})`,
+          `已提交并追踪 ${prRef}（${prStatusText}）`,
+          `Tracking ${prRef} (${prStatusText})`,
         );
+
+    const labelsList = Array.isArray(meta.labels) ? meta.labels.map((l) => String(l).toLowerCase()) : [];
+    const awaitingAuthor =
+      meta.reviewDecision === "CHANGES_REQUESTED" ||
+      labelsList.some((l) => l.includes("awaiting-author") || l.includes("changes"));
 
     if (meta.mergeStateStatus === "DIRTY") {
       stoppedAt = t(
         lang,
-        "停在远端分支合并冲突：可先由助手本地拉取并排查冲突文件，修复后再由你确认推送",
-        "Paused on merge conflict: assistant can inspect/resolve locally first; git push awaits your approval",
+        "检测到与主干存在合并冲突，待自主在本地拉取解决冲突并跑通验证（完成后再提请确认推送）",
+        "Merge conflict detected — queued for autonomous local resolution & verification before push approval",
       );
-    } else if (meta.reviewDecision === "CHANGES_REQUESTED" || /awaiting-author/i.test(String(topPr.summary))) {
+    } else if (awaitingAuthor) {
       stoppedAt = t(
         lang,
-        "停在等待作者响应 Review 意见：可先本地排查并准备修改方案，推送 PR 前交由你确认",
-        "Paused awaiting author response to review feedback: can prepare local fix first; pushing PR awaits approval",
+        "收到审稿人修改意见，待自主在本地完成修改/草稿与测试验证（完成后再提请确认更新 PR）",
+        "Review feedback received — queued for autonomous local fix/draft & verification before PR update",
       );
     } else if (Number(meta.failedCheckCount ?? 0) > 0) {
       stoppedAt = t(
         lang,
-        `停在 CI 检查失败（${meta.failedCheckCount} 项）：可由助手先本地复现与修复验证，再待你确认提交`,
-        `Paused on ${meta.failedCheckCount} failing CI check(s): can reproduce/fix locally; push awaits your approval`,
+        `CI 检查失败（${meta.failedCheckCount} 项），待自主在本地复现修复并验证通过（完成后再提请确认推送）`,
+        `${meta.failedCheckCount} failing CI check(s) — queued for autonomous local fix & test pass before push`,
       );
     } else if (topPr.kind === "review") {
       stoppedAt = t(
         lang,
-        "停在等待你完成代码评审意见（外部提交 Review 需你拍板）",
-        "Waiting for your code review decision (submitting external review requires your approval)",
+        "等待你完成代码评审（可先由助手本地通读 diff 整理评审要点，外部提交 Review 需你拍板）",
+        "Waiting for your code review (assistant can prepare local diff notes; submitting review awaits approval)",
       );
     } else {
-      stoppedAt = t(lang, "PR 已提交，停在等待上游 Maintainer 评审反馈", "PR submitted — waiting for upstream maintainer review");
+      stoppedAt = t(lang, "PR 检查正常，等待上游 Maintainer 评审反馈", "PR checks healthy — waiting for upstream maintainer review");
     }
   } else if (dirty) {
     const modCount = Number(dirty.rawMeta?.modifiedCount ?? 0);
@@ -213,27 +251,31 @@ export function proposeAutonomousMissions(
     const autoTrackTag = t(lang, "自主追踪", "Auto-Tracked");
     if (!sourceTags.includes(autoTrackTag) && !existing) sourceTags.push(autoTrackTag);
 
+    // Never interrupt the user with `needs_human` before local fixes/verifications are actually done.
+    // Only clean unpushed branches (zero dirty files) or incoming review requests truly start at an external gate.
     let externalAction: MissionExternalAction | null = existing?.externalAction ?? null;
-    if (!externalAction && topPr && thread.priority === "P0") {
-      externalAction = {
-        type: "submit_pr",
-        label: t(lang, "确认推送并更新 PR", "Approve Push & Update PR"),
-        preview: t(
-          lang,
-          `本地排查并完成验证后，需由你确认推送分支到 ${topPr.sourceRef}`,
-          `After local verification, confirm pushing branch updates to ${topPr.sourceRef}`,
-        ),
-        commandHint: topPr.url,
-      };
-    } else if (!externalAction && aheadBranch) {
+    const isCleanUnpushed = Boolean(aheadBranch && !dirty);
+    const isIncomingReview = Boolean(topPr && topPr.kind === "review");
+    if (!externalAction && isCleanUnpushed && aheadBranch) {
       externalAction = {
         type: "git_push",
         label: t(lang, "确认推送本地提交", "Approve git push"),
         preview: t(
           lang,
-          `${repoNameFromCwd(thread.cwd) || thread.title} 领先远端 ${aheadBranch.rawMeta?.ahead ?? 1} 次提交，等待你确认 git push`,
-          `${repoNameFromCwd(thread.cwd) || thread.title} is ${aheadBranch.rawMeta?.ahead ?? 1} commit(s) ahead — awaiting git push approval`,
+          `${repoNameFromCwd(thread.cwd) || thread.title} 工作区干净且领先远端 ${aheadBranch.rawMeta?.ahead ?? 1} 次提交，仅剩 git push 待你拍板`,
+          `${repoNameFromCwd(thread.cwd) || thread.title} is clean and ${aheadBranch.rawMeta?.ahead ?? 1} commit(s) ahead — ready for git push approval`,
         ),
+      };
+    } else if (!externalAction && isIncomingReview && topPr) {
+      externalAction = {
+        type: "submit_pr",
+        label: t(lang, "确认提交代码评审", "Approve PR Review Submission"),
+        preview: t(
+          lang,
+          `${topPr.sourceRef} 请求你评审，外部提交 Review 意见需你最终确认`,
+          `Review requested on ${topPr.sourceRef}; submitting external review awaits your confirmation`,
+        ),
+        commandHint: topPr.url,
       };
     }
 
@@ -243,7 +285,7 @@ export function proposeAutonomousMissions(
         anchorKey: thread.anchorKey,
         title: thread.title,
         tier: thread.priority,
-        status: thread.priority === "P0" && externalAction ? "needs_human" : "proposed",
+        status: externalAction ? "needs_human" : "proposed",
         origin: topPr || dirty ? "thread_derived" : "auto_proposed",
         sourceTag: sourceTags[0] ?? t(lang, "自主规划", "Auto-Planned"),
         sourceTags,
@@ -262,9 +304,11 @@ export function proposeAutonomousMissions(
       db.upsertMission(mission);
       created += 1;
     } else if (existing.iterations.length === 0) {
+      const nextTier: Priority =
+        existing.status === "needs_human" && thread.priority === "P2" ? "P1" : thread.priority;
       db.upsertMission({
         ...existing,
-        tier: thread.priority,
+        tier: nextTier,
         didSummary,
         stoppedAt,
         alignedGoal: align.alignedGoal,
@@ -382,10 +426,10 @@ export async function runLocalAutonomousPass(
 
           const comments: any[] = Array.isArray(pr.comments) ? pr.comments : [];
           const reviews: any[] = Array.isArray(pr.reviews) ? pr.reviews : [];
-          const latestReview = [...reviews].reverse().find((r) => r.body && String(r.body).trim());
-          const latestComment = comments[comments.length - 1];
+          const latestReview = [...reviews].reverse().find((r) => stripMarkdownNoise(String(r.body ?? ""), 110).length > 4);
+          const latestComment = [...comments].reverse().find((c) => stripMarkdownNoise(String(c.body ?? ""), 110).length > 4);
           const latestFeedback = sanitizeForStorage(
-            cleanText(String(latestReview?.body ?? latestComment?.body ?? ""), 110),
+            stripMarkdownNoise(String(latestReview?.body ?? latestComment?.body ?? ""), 96),
           );
           const failedChecks = (Array.isArray(pr.statusCheckRollup) ? pr.statusCheckRollup : [])
             .filter((c: any) => ["FAILURE", "ERROR", "TIMED_OUT"].includes(String(c.conclusion || c.state || "").toUpperCase()))
@@ -423,11 +467,37 @@ export async function runLocalAutonomousPass(
             }
           }
 
-          const needsAction =
-            pr.mergeStateStatus === "DIRTY" ||
+          const hasReviewActionFeedback =
             pr.reviewDecision === "CHANGES_REQUESTED" ||
+            /\b(please|issue found|fix|conflict|de-noise|change|nit|update)\b/i.test(latestFeedback);
+          const needsLocalFix =
+            pr.mergeStateStatus === "DIRTY" ||
             failedChecks.length > 0 ||
+            hasReviewActionFeedback ||
             mission.tier === "P0";
+
+          // Important: discovering a PR conflict, failing CI, or review comment is a LOCAL work item,
+          // NOT a human-approval blocker! Keep status="proposed" so the autonomous engine fixes & verifies locally first.
+          const stoppedSpecific =
+            pr.mergeStateStatus === "DIRTY"
+              ? t(
+                  lang,
+                  `与 ${pr.baseRefName || "main"} 存在合并冲突，待助手在本地拉取解决并跑通测试（完成后再交由你确认推送）`,
+                  `Merge conflict against ${pr.baseRefName || "main"} — ready for autonomous local resolution & tests before push approval`,
+                )
+              : failedChecks.length > 0
+                ? t(
+                    lang,
+                    `CI 失败（${failedChecks.slice(0, 2).join(", ")}），待助手在本地复现修复并验证通过后再交由你确认推送`,
+                    `Failing CI (${failedChecks.slice(0, 2).join(", ")}) — ready for autonomous local fix & verification before push approval`,
+                  )
+                : hasReviewActionFeedback
+                  ? t(
+                      lang,
+                      "收到审稿/评论反馈，待助手在本地完成修改或起草更新方案并验证（完成后再交由你确认更新 PR）",
+                      "Review feedback received — ready for autonomous local fix/draft & verification before PR update approval",
+                    )
+                  : t(lang, "远端检查正常，等待上游 Maintainer 评审", "Remote checks healthy — waiting for upstream maintainer review");
 
           const sep = lang === "zh" ? "；" : "; ";
           const updated = db.appendMissionIteration(
@@ -436,35 +506,18 @@ export async function runLocalAutonomousPass(
               hypothesis: t(lang, "只读拉取 PR 最新评论、CI 失败项与冲突状态，定位具体卡点", "Fetch latest PR comments, CI checks, and merge status to pinpoint blockers"),
               action: t(lang, "执行只读 gh pr view + 本地 git status 对账", "Read-only `gh pr view` + local `git status` check"),
               finding: `${findings.join(sep)}${localNote ? `${sep}${localNote}` : ""}`,
-              decision: needsAction ? "needs_human" : "continue",
+              decision: "continue",
             },
             {
-              status: needsAction ? "needs_human" : "proposed",
-              tier: needsAction ? "P0" : "P1",
+              status: "proposed",
+              tier: needsLocalFix ? "P0" : "P1",
               didSummary: t(
                 lang,
-                `已自主排查 PR 状态与评论：${cleanText(findings.join("；"), 110)}${localNote ? `（${localNote}）` : ""}`,
-                `Inspected PR & comments: ${cleanText(findings.join("; "), 110)}${localNote ? ` (${localNote})` : ""}`,
+                `已排查 PR：${cleanText(findings.join("；"), 104)}${localNote ? `（${localNote}）` : ""}`,
+                `Inspected PR: ${cleanText(findings.join("; "), 104)}${localNote ? ` (${localNote})` : ""}`,
               ),
-              stoppedAt: needsAction
-                ? t(
-                    lang,
-                    "本地已定位阻塞点；可继续「深度自主闭环」在本地分支修完验证，最终 git push / 更新 PR 需你拍板",
-                    'Blocker pinpointed locally; use "Deep Autonomous Loop" to fix & test locally — final git push / PR update awaits your approval',
-                  )
-                : t(lang, "远端检查正常，停在等待上游 Maintainer 评审", "Remote checks healthy — waiting for upstream maintainer review"),
-              externalAction: needsAction
-                ? {
-                    type: "submit_pr",
-                    label: t(lang, "确认推送并更新 PR", "Approve Push & Update PR"),
-                    preview: t(
-                      lang,
-                      `待本地修复验证完成后，由你决定是否 push 到 ${pr.headRefName || mission.repo}`,
-                      `Confirm pushing verified local fixes to ${pr.headRefName || mission.repo}`,
-                    ),
-                    commandHint: mission.url,
-                  }
-                : null,
+              stoppedAt: stoppedSpecific,
+              externalAction: null,
             },
           );
           if (updated) updatedMissions.push(updated);
@@ -530,45 +583,45 @@ export async function runLocalAutonomousPass(
               )
             : t(lang, `工作区干净，有 ${ahead} 次本地提交领先远端`, `Clean tree, ${ahead} local commit(s) ahead of remote`);
 
+        // Only mark `needs_human` for git push when working tree is CLEAN (zero uncommitted local work remaining).
+        const readyToPushOnly = ahead > 0 && files.length === 0;
         const updated = db.appendMissionIteration(
           mission.id,
           {
-            hypothesis: t(lang, "盘点本地改动分布与远端同步差异，判断是否需要人工决策或本地验证", "Group dirty files by module and check remote divergence"),
+            hypothesis: t(lang, "盘点本地改动分布与远端同步差异，判断是否可直接自主推进或已可推送", "Group dirty files by module and check remote divergence"),
             action: t(lang, "执行只读 git status 模块归类分析", "Read-only `git status` module grouping"),
             finding,
-            decision: ahead > 0 ? "needs_human" : "continue",
+            decision: readyToPushOnly ? "needs_human" : "continue",
           },
           {
-            status: ahead > 0 ? "needs_human" : "proposed",
+            status: readyToPushOnly ? "needs_human" : "proposed",
             didSummary: t(
               lang,
-              `已自主盘点 ${repoNameFromCwd(mission.cwd)}：${finding}`,
+              `已盘点 ${repoNameFromCwd(mission.cwd)}：${finding}`,
               `Triaged ${repoNameFromCwd(mission.cwd)}: ${finding}`,
             ),
-            stoppedAt:
-              ahead > 0
-                ? t(
+            stoppedAt: readyToPushOnly
+              ? t(
+                  lang,
+                  `本地工作区已干净且领先远端 ${ahead} 次提交，仅剩 git push 待你拍板`,
+                  `Working tree clean & ${ahead} commit(s) ahead — only git push awaits your approval`,
+                )
+              : t(
+                  lang,
+                  "本地有进行中改动，待自主完成代码审查、补全迭代与测试验证后再整理交付",
+                  "Active local changes — ready for autonomous code review, iteration & test verification",
+                ),
+            externalAction: readyToPushOnly
+              ? {
+                  type: "git_push",
+                  label: t(lang, "确认 git push 到远端", "Approve git push"),
+                  preview: t(
                     lang,
-                    `停在本地领先远端 ${ahead} 次提交：git push 属于对外操作，需你确认推送`,
-                    `Paused ${ahead} commit(s) ahead of remote: git push is external and awaits your approval`,
-                  )
-                : t(
-                    lang,
-                    "停在本地未提交改动阶段，可继续触发「深度自主闭环」做本地代码审查与测试验证",
-                    'Paused on uncommitted local work; trigger "Deep Autonomous Loop" for local review & test verification',
+                    `${repoNameFromCwd(mission.cwd)} 工作区干净，有 ${ahead} 次本地提交待推送`,
+                    `${repoNameFromCwd(mission.cwd)} is clean with ${ahead} local commit(s) ready to push`,
                   ),
-            externalAction:
-              ahead > 0
-                ? {
-                    type: "git_push",
-                    label: t(lang, "确认 git push 到远端", "Approve git push"),
-                    preview: t(
-                      lang,
-                      `${repoNameFromCwd(mission.cwd)} 有 ${ahead} 次本地提交待推送`,
-                      `${repoNameFromCwd(mission.cwd)} has ${ahead} local commit(s) ready to push`,
-                    ),
-                  }
-                : null,
+                }
+              : null,
           },
         );
         if (updated) updatedMissions.push(updated);
@@ -612,32 +665,85 @@ export function launchDeepAutonomousAgent(
   }
 
   const nowIso = new Date().toISOString();
-  db.upsertMission({ ...mission, status: "running", updatedAt: nowIso });
+  db.upsertMission({
+    ...mission,
+    status: "running",
+    stoppedAt: t(
+      lang,
+      "正在本地沙箱自主执行排查、修复与测试验证…",
+      "Autonomously diagnosing, fixing, and verifying in local sandbox…",
+    ),
+    externalAction: null,
+    updatedAt: nowIso,
+  });
+  db.setKv(`last_auto_dispatch:${mission.id}`, nowIso);
+
+  const logsDir = path.join(dataDir, "logs");
+  try {
+    mkdirSync(logsDir, { recursive: true });
+  } catch {
+    // Ignore log directory creation error.
+  }
+  const safeFile = mission.id.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const logFile = path.join(logsDir, `${safeFile}.log`);
+
+  const isPrMission = Boolean(mission.url && /github\.com\/[^/]+\/[^/]+\/pull\/\d+/i.test(mission.url));
+  const taskDirective = isPrMission
+    ? [
+        `TASK EXECUTION PLAYBOOK (GitHub PR — DO THE REAL LOCAL WORK FIRST):`,
+        `- Inspect full PR comments, reviews, checks, and diff using read-only \`gh pr view\` / \`gh pr diff\`.`,
+        `- If the PR has merge conflicts, failing CI, or requested code changes and a local checkout exists (${mission.cwd || "check workspace"}), ACTUALLY fix the code / resolve conflicts locally and run the repo's build/typecheck/tests across multiple rounds until passing.`,
+        `- If the reviewer asked to improve/de-noise the PR description or reply to a review comment, ACTUALLY read the diff and draft the concise, crisp, human-written PR body or reply locally, saving the exact ready-to-apply preview in \`externalAction.preview\` (and the exact \`gh pr edit\` / \`git push\` command in \`commandHint\`).`,
+        `- ONLY call \`radar_mission_finish(status="needs_human", ...)\` AFTER local fixes/drafts/tests are genuinely completed and ready for final 1-click push or PR edit.`,
+        `- If the PR turns out to need zero action (e.g., bot false positive, already merged, or purely waiting on upstream maintainer), call \`radar_mission_finish(status="completed_silent", ...)\`.`,
+      ]
+    : [
+        `TASK EXECUTION PLAYBOOK (Local Workspace / Feature Iteration — DO THE REAL LOCAL WORK):`,
+        `- Inspect the repository (${mission.cwd || "(no cwd)"}) git diff, status, tests, and recent context.`,
+        `- Autonomously perform safe local work: fix failing tests/type errors, resolve bugs, refine code/docs, or iterate on the aligned feature locally.`,
+        `- Run typecheck / build / unit tests and iterate across multiple rounds until local verification is clean.`,
+        `- If the task is 100% resolved locally with no external side-effect needed, call \`radar_mission_finish(status="completed_silent", ...)\`.`,
+        `- ONLY call \`radar_mission_finish(status="needs_human", ...)\` when local implementation & verification are finished and ready for an external step (git push / submit PR / publish / send message), with the concrete diff/summary preview.`,
+      ];
 
   const prompt = [
     `You are Context Radar's local-only autonomous execution engine (output language: ${lang === "zh" ? "简体中文" : "English"}).`,
-    `Autonomously advance this mission:`,
+    `DO NOT stop prematurely after merely identifying a problem — ACTUALLY solve, fix, draft, and verify everything locally first!`,
+    ``,
+    `MISSION:`,
     `- Mission ID: ${mission.id}`,
     `- Title: ${mission.title}`,
     `- Aligned North Star Goal: ${mission.alignedGoal} (${mission.alignmentScore}%)`,
     `- Working Directory: ${mission.cwd || "(none)"}`,
     `- Repo / Link: ${mission.repo || mission.url || "(none)"}`,
     `- Done so far: ${mission.didSummary}`,
-    `- Currently paused at: ${mission.stoppedAt}`,
+    `- Previous state: ${mission.stoppedAt}`,
+    ``,
+    ...taskDirective,
     ``,
     `STRICT RED LINES (NEVER VIOLATE):`,
-    `1. NEVER perform external side effects: NO git push, NO creating/updating/commenting/merging GitHub PRs or Issues, NO sending Feishu/emails, NO publishing packages/artifacts, NO placing orders/payments.`,
+    `1. NEVER execute external side effects: NO \`git push\`, NO \`gh pr edit\` / \`gh pr comment\` / \`gh pr create\` / \`gh pr merge\`, NO sending Feishu/emails, NO publishing packages/artifacts, NO placing orders/payments.`,
     `2. NEVER upload any user code, transcripts, or personal data to external services.`,
     ``,
-    `AUTONOMOUS LOOP PROTOCOL:`,
-    `1. For all safe local investigation, code reading, log inspection, and local typecheck/test verification, iterate autonomously across multiple rounds.`,
-    `2. Log each round via radar_mission_log_step(missionId="${mission.id}", ...). When a round surfaces a new local question, continue to the next round.`,
-    `3. Finish by calling radar_mission_finish(missionId="${mission.id}", ...):`,
-    `   - Use status="completed_silent" if completely solved locally with nothing requiring human follow-up.`,
-    `   - Use status="needs_human" if stopped at an external side-effect gate, providing crisp didSummary, stoppedAt, and externalAction preview.`,
+    `REPORTING PROTOCOL:`,
+    `1. Log each real investigation/fix/test round via \`radar_mission_log_step(missionId="${mission.id}", ...)\`.`,
+    `2. Always finish by calling \`radar_mission_finish(missionId="${mission.id}", ...)\` with a concrete \`didSummary\` (what you ACTUALLY fixed/verified/drafted) and \`stoppedAt\` (either silently resolved, or ready for the final external approval step).`,
   ].join("\n");
 
-  const args = [...agy.prefixArgs, "-p", prompt, "--sandbox", "--effort", "medium", "--print-timeout", "8m"];
+  const args = [
+    ...agy.prefixArgs,
+    "-p",
+    prompt,
+    "--sandbox",
+    "--mode",
+    "accept-edits",
+    "--effort",
+    "medium",
+    "--print-timeout",
+    "10m",
+    "--log-file",
+    logFile,
+  ];
   if (mission.cwd && existsSync(mission.cwd)) {
     args.push("--add-dir", mission.cwd);
   }
@@ -650,7 +756,53 @@ export function launchDeepAutonomousAgent(
     env: {
       ...process.env,
       CONTEXT_RADAR_DATA_DIR: dataDir,
+      CONTEXT_RADAR_INSIDE_WORKER: "1",
     },
+  });
+
+  // Self-healing exit watcher: if the sandboxed process exits without calling radar_mission_finish,
+  // capture a sanitized summary from its log so the card never gets stuck in "running" forever.
+  child.on("exit", (code) => {
+    try {
+      const latest = db.getMission(mission.id);
+      if (!latest || latest.status !== "running") return;
+      let tailNote = "";
+      if (existsSync(logFile)) {
+        const rawLog = readFileSync(logFile, "utf8");
+        const lastLine = rawLog
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .slice(-3)
+          .join(" ");
+        tailNote = sanitizeForStorage(stripMarkdownNoise(lastLine, 120));
+      }
+      db.appendMissionIteration(
+        mission.id,
+        {
+          hypothesis: t(lang, "确认后台沙箱自主执行退出状态", "Verify sandboxed autonomous worker completion"),
+          action: t(lang, "本地沙箱自主执行结束", "Sandboxed autonomous run exited"),
+          finding:
+            tailNote ||
+            t(
+              lang,
+              `后台沙箱进程已退出（exit=${code ?? "unknown"}），未写入最终完成状态`,
+              `Sandboxed worker exited (code=${code ?? "unknown"}) without calling radar_mission_finish`,
+            ),
+          decision: "continue",
+        },
+        {
+          status: "proposed",
+          stoppedAt: t(
+            lang,
+            "本轮沙箱执行已结束，可点「自主修复」继续下一轮或点「对话」切入协同",
+            'Sandbox round ended — click "Fix Locally" to retry or "Chat" to collaborate',
+          ),
+        },
+      );
+    } catch {
+      // Best-effort recovery; DB may already be closed on server shutdown.
+    }
   });
   child.unref();
 
@@ -658,10 +810,76 @@ export function launchDeepAutonomousAgent(
     started: true,
     message: t(
       lang,
-      `已启动沙箱自主闭环引擎推进「${cleanText(mission.title, 36)}」，完成后将自动更新侧栏卡片。`,
-      `Started sandboxed autonomous loop for "${cleanText(mission.title, 36)}"; card will update automatically.`,
+      `已启动本地沙箱自主修复/推进「${cleanText(mission.title, 34)}」，将自动执行并更新卡片。`,
+      `Started autonomous sandbox execution for "${cleanText(mission.title, 34)}"; card updates automatically.`,
     ),
   };
+}
+
+/**
+ * Automatically dispatches sandboxed autonomous workers for top actionable missions
+ * (PR fixes/conflicts/reviews, pinned North Star goals) while honoring concurrency & cooldown limits.
+ */
+export function dispatchAutonomousWorkers(
+  db: RadarDB,
+  dataDir: string,
+  config: RadarConfig,
+  options: { maxConcurrent?: number; cooldownHours?: number } = {},
+): number {
+  if (!config.autonomousHeadlessEnabled) return 0;
+  if (
+    process.env.CONTEXT_RADAR_INSIDE_WORKER === "1" ||
+    process.env.CONTEXT_RADAR_DISABLE_AUTO_DISPATCH === "1" ||
+    process.env.NODE_TEST_CONTEXT
+  ) {
+    return 0;
+  }
+  // Never spawn real headless agents from temporary test directories.
+  const normTmp = path.resolve(os.tmpdir()).toLowerCase();
+  const normData = path.resolve(dataDir).toLowerCase();
+  if (normData.startsWith(normTmp)) return 0;
+  if (!resolveCommand("agy")) return 0;
+
+  const maxConcurrent = options.maxConcurrent ?? 2;
+  const cooldownHours = options.cooldownHours ?? 6;
+  const allMissions = db.listMissions({ limit: 40 });
+
+  // Recover zombie running missions older than 15 minutes.
+  const now = Date.now();
+  let activeRunning = 0;
+  for (const m of allMissions) {
+    if (m.status === "running") {
+      const mins = (now - Date.parse(m.updatedAt)) / 60_000;
+      if (Number.isFinite(mins) && mins > 15) {
+        db.upsertMission({ ...m, status: "proposed", updatedAt: new Date(now).toISOString() });
+      } else {
+        activeRunning += 1;
+      }
+    }
+  }
+
+  const slots = Math.max(0, maxConcurrent - activeRunning);
+  if (slots === 0) return 0;
+
+  // Prioritize P0 actionable PRs & user-pinned goal iterations that actually have local work to perform.
+  const candidates = allMissions
+    .filter((m) => m.status === "proposed")
+    .filter((m) => {
+      const lastDispatch = db.getKv(`last_auto_dispatch:${m.id}`);
+      if (lastDispatch && hoursSince(lastDispatch, now) < cooldownHours) return false;
+      const isActionablePr = Boolean(m.url && /github\.com\/[^/]+\/[^/]+\/pull\/\d+/i.test(m.url) && m.tier === "P0");
+      const isPinnedGoal = m.anchorKey.startsWith("goal-mission:");
+      return isActionablePr || isPinnedGoal;
+    })
+    .sort((a, b) => tierRank(b.tier) - tierRank(a.tier) || b.alignmentScore - a.alignmentScore)
+    .slice(0, slots);
+
+  let launched = 0;
+  for (const m of candidates) {
+    const res = launchDeepAutonomousAgent(db, dataDir, config, m.id);
+    if (res.started) launched += 1;
+  }
+  return launched;
 }
 
 function tierRank(p: Priority): number {
@@ -693,6 +911,8 @@ export function buildFeedCards(
     usedAnchors.add(m.anchorKey);
 
     const pinned = Boolean(itemState?.pinned);
+    const runningAgeMin = (Date.now() - Date.parse(m.updatedAt)) / 60_000;
+    const isRunning = m.status === "running" && (!Number.isFinite(runningAgeMin) || runningAgeMin <= 15);
     const stage: FeedCard["stage"] =
       m.status === "completed_silent"
         ? "completed_silent"
@@ -752,35 +972,41 @@ export function buildFeedCards(
           }
         : m.externalAction;
 
+    const cardTier: Priority = stage === "needs_human" && m.tier === "P2" ? "P1" : m.tier;
     const defaultAutoTag = t(lang, "自主规划", "Autonomous");
     const card: FeedCard = {
       id: m.id,
       anchorKey: m.anchorKey,
       missionId: m.id,
-      tier: m.tier,
+      tier: cardTier,
       stage,
       title: linkedThread && langMismatch ? linkedThread.title : m.title,
-      didSummary: localizedDid,
-      stoppedAt: localizedStopped,
+      didSummary: stripMarkdownNoise(localizedDid, 140),
+      stoppedAt: stripMarkdownNoise(localizedStopped, 140),
       sourceTag: localizedTags[0] || defaultAutoTag,
       sourceTags: localizedTags.length > 0 ? localizedTags : [defaultAutoTag],
       alignedGoal: reAlign.alignedGoal,
       alignmentScore: reAlign.score,
       pinned,
+      isRunning,
       updatedAt: m.updatedAt,
       cwd: m.cwd || linkedThread?.cwd || "",
       repo: m.repo || linkedThread?.repo || "",
       url: m.url || linkedThread?.evidence.find((e) => /^https?:\/\//i.test(e.url))?.url || "",
       externalAction: localizedExt,
-      iterations: m.iterations,
+      iterations: m.iterations.map((it) => ({
+        ...it,
+        finding: stripMarkdownNoise(it.finding, 220),
+      })),
       evidence:
         linkedThread?.evidence ??
         (m.url ? [{ label: m.repo || t(lang, "查看来源", "Source"), kind: "link", url: m.url, timestamp: m.updatedAt, source: m.sourceTag }] : []),
       sessionIds: linkedThread?.sessions.map((s) => s.id) ?? [],
       score:
         (pinned ? 300 : 0) +
+        (m.status === "running" ? 150 : 0) +
         (stage === "needs_human" ? 120 : stage === "autonomous" ? 70 : 10) +
-        tierRank(m.tier) * 40 +
+        tierRank(cardTier) * 40 +
         Math.round(reAlign.score * 0.35),
     };
 
@@ -799,7 +1025,8 @@ export function buildFeedCards(
       ? { didSummary: tThread.didSummary, stoppedAt: tThread.stoppedAt }
       : deriveDidAndStopped(tThread, lang);
 
-    const stage: FeedCard["stage"] = tThread.priority === "P0" ? "needs_human" : "tracking";
+    const hasIncomingReview = tThread.signals.some((s) => s.kind === "review");
+    const stage: FeedCard["stage"] = hasIncomingReview ? "needs_human" : tThread.priority === "P0" ? "autonomous" : "tracking";
     activeCards.push({
       id: `thread:${tThread.anchorKey}`,
       anchorKey: tThread.anchorKey,
@@ -807,8 +1034,8 @@ export function buildFeedCards(
       tier: tThread.priority,
       stage,
       title: tThread.title,
-      didSummary,
-      stoppedAt,
+      didSummary: stripMarkdownNoise(didSummary, 140),
+      stoppedAt: stripMarkdownNoise(stoppedAt, 140),
       sourceTag: sourceTags[0] ?? sourceTagLabel("workspace", lang),
       sourceTags,
       alignedGoal: align.alignedGoal,

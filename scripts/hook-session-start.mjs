@@ -1,10 +1,12 @@
 // src/hooks/session-start.ts
-import { existsSync as existsSync9, readFileSync as readFileSync5 } from "node:fs";
-import path9 from "node:path";
+import { existsSync as existsSync9, readFileSync as readFileSync6 } from "node:fs";
+import path10 from "node:path";
 
 // src/autonomy.ts
 import { spawn } from "node:child_process";
-import { existsSync as existsSync4 } from "node:fs";
+import { existsSync as existsSync4, mkdirSync as mkdirSync2, readFileSync as readFileSync3 } from "node:fs";
+import os2 from "node:os";
+import path5 from "node:path";
 
 // src/i18n.ts
 function detectSystemLocale() {
@@ -77,10 +79,21 @@ function isInsideTempDir(targetPath) {
   return normTarget === normTmp || normTarget.startsWith(`${normTmp}${path.sep}`);
 }
 function resolveDataDir(explicitDir) {
-  const candidate = explicitDir?.trim() || process.env.CONTEXT_RADAR_DATA_DIR?.trim() || process.env.PLUGIN_DATA?.trim();
+  const workerOverride = process.env.CONTEXT_RADAR_INSIDE_WORKER === "1" ? process.env.CONTEXT_RADAR_DATA_DIR?.trim() : "";
+  const candidate = workerOverride || explicitDir?.trim() || process.env.CONTEXT_RADAR_DATA_DIR?.trim() || process.env.PLUGIN_DATA?.trim();
   if (candidate) {
     mkdirSync(candidate, { recursive: true });
-    if (!isInsideTempDir(candidate) && process.env.CONTEXT_RADAR_NO_POINTER !== "1") {
+    const isCliDataDir = /[\\/]antigravity-cli[\\/]/i.test(candidate);
+    let pointerAlreadyHasDb = false;
+    if (isCliDataDir && existsSync(POINTER_FILE)) {
+      try {
+        const cur = readFileSync(POINTER_FILE, "utf8").trim();
+        pointerAlreadyHasDb = Boolean(cur && existsSync(path.join(cur, "radar.db")));
+      } catch {
+        pointerAlreadyHasDb = false;
+      }
+    }
+    if (!workerOverride && !isInsideTempDir(candidate) && process.env.CONTEXT_RADAR_NO_POINTER !== "1" && !(isCliDataDir && pointerAlreadyHasDb)) {
       try {
         mkdirSync(path.dirname(POINTER_FILE), { recursive: true });
         writeFileSync(POINTER_FILE, candidate, "utf8");
@@ -780,6 +793,24 @@ function deriveThreadSourceTags(thread, lang = "zh") {
   }
   return tags.length > 0 ? tags.slice(0, 4) : [sourceTagLabel("workspace", lang)];
 }
+function stripMarkdownNoise(raw, maxLen = 120) {
+  const cleaned = String(raw ?? "").replace(/<!--[\s\S]*?-->/g, " ").replace(/<!--[\s\S]*$/g, " ").replace(/```[\s\S]*?```/g, " ").replace(/!\[[^\]]*\]\([^)]*\)/g, " ").replace(/\[([^\]]+)\]\([^)]*\)/g, "$1").replace(/(?:^|[\s「"'(])#{1,6}\s+/g, (m) => m.startsWith("#") ? " " : m[0]).replace(/[*_~`>|]/g, " ").replace(/^\s*[-+]\s+/gm, "").replace(/\s+/g, " ").trim();
+  return cleanText(cleaned, maxLen);
+}
+function formatPrStatusFromMeta(meta, lang) {
+  const hints = [];
+  if (meta.reviewDecision === "CHANGES_REQUESTED") hints.push(t(lang, "\u9700\u6309 Review \u4FEE\u6539", "Changes requested"));
+  if (meta.reviewDecision === "APPROVED") hints.push(t(lang, "\u5DF2 Approved", "Approved"));
+  if (meta.mergeStateStatus === "DIRTY") hints.push(t(lang, "\u5B58\u5728\u5408\u5E76\u51B2\u7A81", "Merge conflict"));
+  const failed = Number(meta.failedCheckCount ?? 0);
+  if (failed > 0) hints.push(t(lang, `CI \u5931\u8D25 ${failed} \u9879`, `${failed} failing CI check(s)`));
+  if (meta.isDraft) hints.push("Draft");
+  const labels = Array.isArray(meta.labels) ? meta.labels.map(String).filter(Boolean) : [];
+  if (labels.length > 0 && hints.length < 2) {
+    hints.push(`${t(lang, "\u6807\u7B7E", "Labels")}: ${labels.slice(0, 2).join(", ")}`);
+  }
+  return hints.length > 0 ? hints.join(" \xB7 ") : t(lang, "\u7B49\u5F85\u8BC4\u5BA1", "Awaiting review");
+}
 function deriveDidAndStopped(thread, lang = "zh") {
   const now = Date.now();
   const topPr = thread.signals.find((s) => s.ecosystem === "github" && (s.kind === "pr" || s.kind === "review"));
@@ -802,41 +833,44 @@ function deriveDidAndStopped(thread, lang = "zh") {
     const meta = topPr.rawMeta ?? {};
     const prRef = topPr.sourceRef || thread.repo;
     const hName = latestSess ? sourceTagLabel(latestSess.harness, lang) : "";
+    const prStatusText = formatPrStatusFromMeta(meta, lang);
     didSummary = latestSess ? t(
       lang,
       `\u5DF2\u5728 ${hName} \u63A8\u8FDB ${prRef}\uFF1A${cleanText(latestSess.lastUserPrompt || latestSess.title, 76)}`,
       `Worked on ${prRef} in ${hName}: ${cleanText(latestSess.lastUserPrompt || latestSess.title, 76)}`
     ) : t(
       lang,
-      `\u5DF2\u63D0\u4EA4\u5E76\u8FFD\u8E2A ${prRef}\uFF08${cleanText(topPr.summary, 64)}\uFF09`,
-      `Tracking ${prRef} (${cleanText(topPr.summary, 64)})`
+      `\u5DF2\u63D0\u4EA4\u5E76\u8FFD\u8E2A ${prRef}\uFF08${prStatusText}\uFF09`,
+      `Tracking ${prRef} (${prStatusText})`
     );
+    const labelsList = Array.isArray(meta.labels) ? meta.labels.map((l) => String(l).toLowerCase()) : [];
+    const awaitingAuthor = meta.reviewDecision === "CHANGES_REQUESTED" || labelsList.some((l) => l.includes("awaiting-author") || l.includes("changes"));
     if (meta.mergeStateStatus === "DIRTY") {
       stoppedAt = t(
         lang,
-        "\u505C\u5728\u8FDC\u7AEF\u5206\u652F\u5408\u5E76\u51B2\u7A81\uFF1A\u53EF\u5148\u7531\u52A9\u624B\u672C\u5730\u62C9\u53D6\u5E76\u6392\u67E5\u51B2\u7A81\u6587\u4EF6\uFF0C\u4FEE\u590D\u540E\u518D\u7531\u4F60\u786E\u8BA4\u63A8\u9001",
-        "Paused on merge conflict: assistant can inspect/resolve locally first; git push awaits your approval"
+        "\u68C0\u6D4B\u5230\u4E0E\u4E3B\u5E72\u5B58\u5728\u5408\u5E76\u51B2\u7A81\uFF0C\u5F85\u81EA\u4E3B\u5728\u672C\u5730\u62C9\u53D6\u89E3\u51B3\u51B2\u7A81\u5E76\u8DD1\u901A\u9A8C\u8BC1\uFF08\u5B8C\u6210\u540E\u518D\u63D0\u8BF7\u786E\u8BA4\u63A8\u9001\uFF09",
+        "Merge conflict detected \u2014 queued for autonomous local resolution & verification before push approval"
       );
-    } else if (meta.reviewDecision === "CHANGES_REQUESTED" || /awaiting-author/i.test(String(topPr.summary))) {
+    } else if (awaitingAuthor) {
       stoppedAt = t(
         lang,
-        "\u505C\u5728\u7B49\u5F85\u4F5C\u8005\u54CD\u5E94 Review \u610F\u89C1\uFF1A\u53EF\u5148\u672C\u5730\u6392\u67E5\u5E76\u51C6\u5907\u4FEE\u6539\u65B9\u6848\uFF0C\u63A8\u9001 PR \u524D\u4EA4\u7531\u4F60\u786E\u8BA4",
-        "Paused awaiting author response to review feedback: can prepare local fix first; pushing PR awaits approval"
+        "\u6536\u5230\u5BA1\u7A3F\u4EBA\u4FEE\u6539\u610F\u89C1\uFF0C\u5F85\u81EA\u4E3B\u5728\u672C\u5730\u5B8C\u6210\u4FEE\u6539/\u8349\u7A3F\u4E0E\u6D4B\u8BD5\u9A8C\u8BC1\uFF08\u5B8C\u6210\u540E\u518D\u63D0\u8BF7\u786E\u8BA4\u66F4\u65B0 PR\uFF09",
+        "Review feedback received \u2014 queued for autonomous local fix/draft & verification before PR update"
       );
     } else if (Number(meta.failedCheckCount ?? 0) > 0) {
       stoppedAt = t(
         lang,
-        `\u505C\u5728 CI \u68C0\u67E5\u5931\u8D25\uFF08${meta.failedCheckCount} \u9879\uFF09\uFF1A\u53EF\u7531\u52A9\u624B\u5148\u672C\u5730\u590D\u73B0\u4E0E\u4FEE\u590D\u9A8C\u8BC1\uFF0C\u518D\u5F85\u4F60\u786E\u8BA4\u63D0\u4EA4`,
-        `Paused on ${meta.failedCheckCount} failing CI check(s): can reproduce/fix locally; push awaits your approval`
+        `CI \u68C0\u67E5\u5931\u8D25\uFF08${meta.failedCheckCount} \u9879\uFF09\uFF0C\u5F85\u81EA\u4E3B\u5728\u672C\u5730\u590D\u73B0\u4FEE\u590D\u5E76\u9A8C\u8BC1\u901A\u8FC7\uFF08\u5B8C\u6210\u540E\u518D\u63D0\u8BF7\u786E\u8BA4\u63A8\u9001\uFF09`,
+        `${meta.failedCheckCount} failing CI check(s) \u2014 queued for autonomous local fix & test pass before push`
       );
     } else if (topPr.kind === "review") {
       stoppedAt = t(
         lang,
-        "\u505C\u5728\u7B49\u5F85\u4F60\u5B8C\u6210\u4EE3\u7801\u8BC4\u5BA1\u610F\u89C1\uFF08\u5916\u90E8\u63D0\u4EA4 Review \u9700\u4F60\u62CD\u677F\uFF09",
-        "Waiting for your code review decision (submitting external review requires your approval)"
+        "\u7B49\u5F85\u4F60\u5B8C\u6210\u4EE3\u7801\u8BC4\u5BA1\uFF08\u53EF\u5148\u7531\u52A9\u624B\u672C\u5730\u901A\u8BFB diff \u6574\u7406\u8BC4\u5BA1\u8981\u70B9\uFF0C\u5916\u90E8\u63D0\u4EA4 Review \u9700\u4F60\u62CD\u677F\uFF09",
+        "Waiting for your code review (assistant can prepare local diff notes; submitting review awaits approval)"
       );
     } else {
-      stoppedAt = t(lang, "PR \u5DF2\u63D0\u4EA4\uFF0C\u505C\u5728\u7B49\u5F85\u4E0A\u6E38 Maintainer \u8BC4\u5BA1\u53CD\u9988", "PR submitted \u2014 waiting for upstream maintainer review");
+      stoppedAt = t(lang, "PR \u68C0\u67E5\u6B63\u5E38\uFF0C\u7B49\u5F85\u4E0A\u6E38 Maintainer \u8BC4\u5BA1\u53CD\u9988", "PR checks healthy \u2014 waiting for upstream maintainer review");
     }
   } else if (dirty) {
     const modCount = Number(dirty.rawMeta?.modifiedCount ?? 0);
@@ -928,6 +962,8 @@ function buildFeedCards(db, threads, persona, lang = "zh") {
     const linkedThread = threadByAnchor.get(m.anchorKey);
     usedAnchors.add(m.anchorKey);
     const pinned = Boolean(itemState?.pinned);
+    const runningAgeMin = (Date.now() - Date.parse(m.updatedAt)) / 6e4;
+    const isRunning = m.status === "running" && (!Number.isFinite(runningAgeMin) || runningAgeMin <= 15);
     const stage = m.status === "completed_silent" ? "completed_silent" : m.status === "needs_human" || Boolean(m.externalAction) ? "needs_human" : "autonomous";
     const hasCjk = /[\u4e00-\u9fff]/.test(`${m.didSummary} ${m.stoppedAt}`);
     const langMismatch = lang === "en" && hasCjk || lang === "zh" && !hasCjk && /[A-Za-z]/.test(m.didSummary);
@@ -958,30 +994,35 @@ function buildFeedCards(db, threads, persona, lang = "zh") {
         `Local inspection complete; external action on ${m.repo || m.title} awaits your confirmation`
       )
     } : m.externalAction;
+    const cardTier = stage === "needs_human" && m.tier === "P2" ? "P1" : m.tier;
     const defaultAutoTag = t(lang, "\u81EA\u4E3B\u89C4\u5212", "Autonomous");
     const card = {
       id: m.id,
       anchorKey: m.anchorKey,
       missionId: m.id,
-      tier: m.tier,
+      tier: cardTier,
       stage,
       title: linkedThread && langMismatch ? linkedThread.title : m.title,
-      didSummary: localizedDid,
-      stoppedAt: localizedStopped,
+      didSummary: stripMarkdownNoise(localizedDid, 140),
+      stoppedAt: stripMarkdownNoise(localizedStopped, 140),
       sourceTag: localizedTags[0] || defaultAutoTag,
       sourceTags: localizedTags.length > 0 ? localizedTags : [defaultAutoTag],
       alignedGoal: reAlign.alignedGoal,
       alignmentScore: reAlign.score,
       pinned,
+      isRunning,
       updatedAt: m.updatedAt,
       cwd: m.cwd || linkedThread?.cwd || "",
       repo: m.repo || linkedThread?.repo || "",
       url: m.url || linkedThread?.evidence.find((e) => /^https?:\/\//i.test(e.url))?.url || "",
       externalAction: localizedExt,
-      iterations: m.iterations,
+      iterations: m.iterations.map((it) => ({
+        ...it,
+        finding: stripMarkdownNoise(it.finding, 220)
+      })),
       evidence: linkedThread?.evidence ?? (m.url ? [{ label: m.repo || t(lang, "\u67E5\u770B\u6765\u6E90", "Source"), kind: "link", url: m.url, timestamp: m.updatedAt, source: m.sourceTag }] : []),
       sessionIds: linkedThread?.sessions.map((s) => s.id) ?? [],
-      score: (pinned ? 300 : 0) + (stage === "needs_human" ? 120 : stage === "autonomous" ? 70 : 10) + tierRank(m.tier) * 40 + Math.round(reAlign.score * 0.35)
+      score: (pinned ? 300 : 0) + (m.status === "running" ? 150 : 0) + (stage === "needs_human" ? 120 : stage === "autonomous" ? 70 : 10) + tierRank(cardTier) * 40 + Math.round(reAlign.score * 0.35)
     };
     if (stage === "completed_silent") {
       silentCompleted.push(card);
@@ -994,7 +1035,8 @@ function buildFeedCards(db, threads, persona, lang = "zh") {
     const align = scoreGoalAlignment(`${tThread.title} ${tThread.whyNow}`, tThread.repo, tThread.cwd, persona, lang);
     const sourceTags = tThread.sourceTags.length > 0 ? tThread.sourceTags : deriveThreadSourceTags(tThread, lang);
     const { didSummary, stoppedAt } = tThread.didSummary ? { didSummary: tThread.didSummary, stoppedAt: tThread.stoppedAt } : deriveDidAndStopped(tThread, lang);
-    const stage = tThread.priority === "P0" ? "needs_human" : "tracking";
+    const hasIncomingReview = tThread.signals.some((s) => s.kind === "review");
+    const stage = hasIncomingReview ? "needs_human" : tThread.priority === "P0" ? "autonomous" : "tracking";
     activeCards.push({
       id: `thread:${tThread.anchorKey}`,
       anchorKey: tThread.anchorKey,
@@ -1002,8 +1044,8 @@ function buildFeedCards(db, threads, persona, lang = "zh") {
       tier: tThread.priority,
       stage,
       title: tThread.title,
-      didSummary,
-      stoppedAt,
+      didSummary: stripMarkdownNoise(didSummary, 140),
+      stoppedAt: stripMarkdownNoise(stoppedAt, 140),
       sourceTag: sourceTags[0] ?? sourceTagLabel("workspace", lang),
       sourceTags,
       alignedGoal: align.alignedGoal,
@@ -1029,23 +1071,23 @@ function buildFeedCards(db, threads, persona, lang = "zh") {
 }
 
 // src/collectors/google.ts
-import { existsSync as existsSync5, readFileSync as readFileSync3, writeFileSync as writeFileSync2 } from "node:fs";
+import { existsSync as existsSync5, readFileSync as readFileSync4, writeFileSync as writeFileSync2 } from "node:fs";
 
 // src/collectors/sessions.ts
-import { existsSync as existsSync6, openSync, readFileSync as readFileSync4, readSync, readdirSync as readdirSync2, statSync as statSync2, closeSync } from "node:fs";
-import os2 from "node:os";
-import path5 from "node:path";
+import { existsSync as existsSync6, openSync, readFileSync as readFileSync5, readSync, readdirSync as readdirSync2, statSync as statSync2, closeSync } from "node:fs";
+import os3 from "node:os";
+import path6 from "node:path";
 var MAX_BYTES_FULL_READ = 12 * 1024 * 1024;
 
 // src/collectors/soulfish.ts
 import { existsSync as existsSync7 } from "node:fs";
-import os3 from "node:os";
-import path6 from "node:path";
+import os4 from "node:os";
+import path7 from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 // src/collectors/workspace.ts
 import { existsSync as existsSync8, readdirSync as readdirSync3 } from "node:fs";
-import path7 from "node:path";
+import path8 from "node:path";
 
 // src/collectors/index.ts
 function priorityRank(p) {
@@ -1320,15 +1362,15 @@ function buildWhyNow(b, harnesses, soonestDueSig, threadTitle, now, lang) {
 }
 
 // src/db.ts
-import { mkdirSync as mkdirSync2 } from "node:fs";
-import path8 from "node:path";
+import { mkdirSync as mkdirSync3 } from "node:fs";
+import path9 from "node:path";
 import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
 var RadarDB = class {
   db;
   dbPath;
   constructor(dataDir) {
-    mkdirSync2(dataDir, { recursive: true });
-    this.dbPath = path8.join(dataDir, "radar.db");
+    mkdirSync3(dataDir, { recursive: true });
+    this.dbPath = path9.join(dataDir, "radar.db");
     this.db = new DatabaseSync2(this.dbPath);
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
     this.migrate();
@@ -1945,7 +1987,7 @@ function mapMissionRow(row) {
 // src/hooks/session-start.ts
 function readStdin() {
   try {
-    return readFileSync5(0, "utf8");
+    return readFileSync6(0, "utf8");
   } catch {
     return "";
   }
@@ -1967,7 +2009,7 @@ function main() {
     return;
   }
   const dataDir = resolveDataDir();
-  if (!existsSync9(path9.join(dataDir, "radar.db"))) {
+  if (!existsSync9(path10.join(dataDir, "radar.db"))) {
     process.stdout.write("{}");
     return;
   }
@@ -1977,7 +2019,11 @@ function main() {
   const db = new RadarDB(dataDir);
   try {
     const threads = computeThreads(db, { focusCwd: cwd, limit: 16, lang });
-    const persona = analyzeUserPersona(db, config, loadPersonaOverrides(dataDir), lang);
+    const cachedPersona = db.getLatestPersonaSnapshot();
+    const cacheAgeHours = cachedPersona ? (Date.now() - Date.parse(cachedPersona.generatedAt)) / 36e5 : Infinity;
+    const cacheHasCjk = cachedPersona ? /[\u4e00-\u9fff]/.test(cachedPersona.summary) : false;
+    const cacheMatchesLocale = cachedPersona && (lang === "zh" ? cacheHasCjk : !cacheHasCjk);
+    const persona = cachedPersona && cacheAgeHours < 6 && cacheMatchesLocale ? cachedPersona : analyzeUserPersona(db, config, loadPersonaOverrides(dataDir), lang);
     const { activeCards } = buildFeedCards(db, threads, persona, lang);
     const now = Date.now();
     const normCwd = cwd ? normalizePath(cwd) : "";

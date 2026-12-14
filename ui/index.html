@@ -10,32 +10,58 @@
     <div id="app" class="shell">
       <header class="topbar">
         <div class="brand">
-          <span class="pulse-dot" aria-hidden="true"></span>
-          <div class="brand-copy">
-            <h1>Context Radar</h1>
-            <p id="status-whisper" class="whisper">Local-only privacy · Ready</p>
-          </div>
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9" opacity="0.28" />
+              <path d="M12 3a9 9 0 0 1 9 9" />
+              <circle cx="12" cy="12" r="4.5" opacity="0.55" />
+              <circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none" />
+            </svg>
+          </span>
+          <h1 class="brand-title">Context Radar</h1>
+          <span id="privacy-indicator" class="privacy-dot" title="Strict Local Privacy · 0 external uploads" aria-label="Strict Local Privacy">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+              <path d="m9 12 2 2 4-4" />
+            </svg>
+          </span>
         </div>
-        <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
-          <button id="btn-lang" class="icon-pill" title="Switch language / 切换语言">EN</button>
-          <button id="btn-sync" class="icon-pill" title="Sync sources & run local triage">
-            <span class="spin-icon" aria-hidden="true">↻</span>
-            <span class="btn-label">Sync</span>
+
+        <div class="top-actions">
+          <button id="btn-lang" class="ghost-btn mono-btn" title="Switch language / 切换语言">EN</button>
+          <button id="btn-sync" class="ghost-btn icon-only" title="Sync sources & run local triage" aria-label="Sync">
+            <svg class="spin-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+              <path d="M3 3v5h5" />
+              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+              <path d="M16 16h5v5" />
+            </svg>
           </button>
         </div>
       </header>
 
-      <nav class="segmented" role="tablist" aria-label="Views">
-        <button class="seg-btn active" data-tab="feed" role="tab" aria-selected="true">Feed</button>
-        <button class="seg-btn" data-tab="persona" role="tab" aria-selected="false">Persona</button>
-        <button class="seg-btn" data-tab="memory" role="tab" aria-selected="false">Memory</button>
+      <nav class="tabbar" role="tablist" aria-label="Views">
+        <button class="tab-btn active" data-tab="feed" role="tab" aria-selected="true">
+          <span class="tab-label">Feed</span>
+          <span id="tab-badge-feed" class="tab-badge hidden"></span>
+        </button>
+        <button class="tab-btn" data-tab="persona" role="tab" aria-selected="false">
+          <span class="tab-label">Persona</span>
+        </button>
+        <button class="tab-btn" data-tab="memory" role="tab" aria-selected="false">
+          <span class="tab-label">Memory</span>
+        </button>
+        <span id="status-whisper" class="tab-whisper"></span>
       </nav>
 
       <main id="content" class="content">
         <div class="empty-state">Loading local context…</div>
       </main>
 
-      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+      <div id="toast" class="toast hidden" role="status" aria-live="polite">
+        <span id="toast-msg"></span>
+        <button id="toast-undo" class="toast-undo hidden" type="button"></button>
+      </div>
     </div>
     <!-- INLINE_JS -->
   </body>

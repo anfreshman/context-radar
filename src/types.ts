@@ -238,6 +238,7 @@ export interface FeedCard {
   alignedGoal: string;
   alignmentScore: number;
   pinned: boolean;
+  isRunning?: boolean;
   updatedAt: string;
   cwd: string;
   repo: string;

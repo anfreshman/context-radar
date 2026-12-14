@@ -15,10 +15,30 @@ function isInsideTempDir(targetPath: string): boolean {
 }
 
 export function resolveDataDir(explicitDir?: string): string {
-  const candidate = explicitDir?.trim() || process.env.CONTEXT_RADAR_DATA_DIR?.trim() || process.env.PLUGIN_DATA?.trim();
+  // Inside a spawned autonomous worker, always bind back to the parent's radar.db
+  // instead of splitting state into antigravity-cli's separate PLUGIN_DATA folder.
+  const workerOverride =
+    process.env.CONTEXT_RADAR_INSIDE_WORKER === "1" ? process.env.CONTEXT_RADAR_DATA_DIR?.trim() : "";
+  const candidate =
+    workerOverride || explicitDir?.trim() || process.env.CONTEXT_RADAR_DATA_DIR?.trim() || process.env.PLUGIN_DATA?.trim();
   if (candidate) {
     mkdirSync(candidate, { recursive: true });
-    if (!isInsideTempDir(candidate) && process.env.CONTEXT_RADAR_NO_POINTER !== "1") {
+    const isCliDataDir = /[\\/]antigravity-cli[\\/]/i.test(candidate);
+    let pointerAlreadyHasDb = false;
+    if (isCliDataDir && existsSync(POINTER_FILE)) {
+      try {
+        const cur = readFileSync(POINTER_FILE, "utf8").trim();
+        pointerAlreadyHasDb = Boolean(cur && existsSync(path.join(cur, "radar.db")));
+      } catch {
+        pointerAlreadyHasDb = false;
+      }
+    }
+    if (
+      !workerOverride &&
+      !isInsideTempDir(candidate) &&
+      process.env.CONTEXT_RADAR_NO_POINTER !== "1" &&
+      !(isCliDataDir && pointerAlreadyHasDb)
+    ) {
       try {
         mkdirSync(path.dirname(POINTER_FILE), { recursive: true });
         writeFileSync(POINTER_FILE, candidate, "utf8");

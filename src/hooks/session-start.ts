@@ -51,7 +51,14 @@ function main() {
   const db = new RadarDB(dataDir);
   try {
     const threads = computeThreads(db, { focusCwd: cwd, limit: 16, lang });
-    const persona = analyzeUserPersona(db, config, loadPersonaOverrides(dataDir), lang);
+    const cachedPersona = db.getLatestPersonaSnapshot();
+    const cacheAgeHours = cachedPersona ? (Date.now() - Date.parse(cachedPersona.generatedAt)) / 3_600_000 : Infinity;
+    const cacheHasCjk = cachedPersona ? /[\u4e00-\u9fff]/.test(cachedPersona.summary) : false;
+    const cacheMatchesLocale = cachedPersona && (lang === "zh" ? cacheHasCjk : !cacheHasCjk);
+    const persona =
+      cachedPersona && cacheAgeHours < 6 && cacheMatchesLocale
+        ? cachedPersona
+        : analyzeUserPersona(db, config, loadPersonaOverrides(dataDir), lang);
     const { activeCards } = buildFeedCards(db, threads, persona, lang);
     const now = Date.now();
     const normCwd = cwd ? normalizePath(cwd) : "";

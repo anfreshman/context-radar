@@ -1,4 +1,4 @@
-import { buildFeedCards, deriveDidAndStopped, deriveThreadSourceTags, proposeAutonomousMissions, runLocalAutonomousPass } from "../autonomy.ts";
+import { buildFeedCards, deriveDidAndStopped, deriveThreadSourceTags, dispatchAutonomousWorkers, proposeAutonomousMissions, runLocalAutonomousPass } from "../autonomy.ts";
 import { loadPersonaOverrides } from "../config.ts";
 import type { RadarDB } from "../db.ts";
 import { ecoLabel, formatRelativeLocale, resolveLocale, t, type Locale } from "../i18n.ts";
@@ -112,6 +112,7 @@ export async function runFullSync(
   const persona = analyzeUserPersona(db, config, overrides, lang);
   const missionsProposed = proposeAutonomousMissions(db, persona, threads, lang);
   const { roundsExecuted } = await runLocalAutonomousPass(db, undefined, lang);
+  const workersLaunched = dispatchAutonomousWorkers(db, dataDir, config);
 
   return {
     startedAt,
@@ -122,7 +123,7 @@ export async function runFullSync(
     signalsUpserted,
     threadsComputed: threads.length,
     missionsProposed,
-    localRoundsExecuted: roundsExecuted,
+    localRoundsExecuted: roundsExecuted + workersLaunched,
   };
 }
 

@@ -1,10 +1,12 @@
 // src/mcp-server.ts
-import { existsSync as existsSync9, readFileSync as readFileSync5 } from "node:fs";
-import path9 from "node:path";
+import { existsSync as existsSync9, readFileSync as readFileSync6 } from "node:fs";
+import path10 from "node:path";
 
 // src/autonomy.ts
 import { spawn } from "node:child_process";
-import { existsSync as existsSync4 } from "node:fs";
+import { existsSync as existsSync4, mkdirSync as mkdirSync2, readFileSync as readFileSync3 } from "node:fs";
+import os2 from "node:os";
+import path5 from "node:path";
 
 // src/i18n.ts
 function detectSystemLocale() {
@@ -89,10 +91,21 @@ function isInsideTempDir(targetPath) {
   return normTarget === normTmp || normTarget.startsWith(`${normTmp}${path.sep}`);
 }
 function resolveDataDir(explicitDir) {
-  const candidate = explicitDir?.trim() || process.env.CONTEXT_RADAR_DATA_DIR?.trim() || process.env.PLUGIN_DATA?.trim();
+  const workerOverride = process.env.CONTEXT_RADAR_INSIDE_WORKER === "1" ? process.env.CONTEXT_RADAR_DATA_DIR?.trim() : "";
+  const candidate = workerOverride || explicitDir?.trim() || process.env.CONTEXT_RADAR_DATA_DIR?.trim() || process.env.PLUGIN_DATA?.trim();
   if (candidate) {
     mkdirSync(candidate, { recursive: true });
-    if (!isInsideTempDir(candidate) && process.env.CONTEXT_RADAR_NO_POINTER !== "1") {
+    const isCliDataDir = /[\\/]antigravity-cli[\\/]/i.test(candidate);
+    let pointerAlreadyHasDb = false;
+    if (isCliDataDir && existsSync(POINTER_FILE)) {
+      try {
+        const cur = readFileSync(POINTER_FILE, "utf8").trim();
+        pointerAlreadyHasDb = Boolean(cur && existsSync(path.join(cur, "radar.db")));
+      } catch {
+        pointerAlreadyHasDb = false;
+      }
+    }
+    if (!workerOverride && !isInsideTempDir(candidate) && process.env.CONTEXT_RADAR_NO_POINTER !== "1" && !(isCliDataDir && pointerAlreadyHasDb)) {
       try {
         mkdirSync(path.dirname(POINTER_FILE), { recursive: true });
         writeFileSync(POINTER_FILE, candidate, "utf8");
@@ -932,6 +945,24 @@ function deriveThreadSourceTags(thread, lang = "zh") {
   }
   return tags.length > 0 ? tags.slice(0, 4) : [sourceTagLabel("workspace", lang)];
 }
+function stripMarkdownNoise(raw, maxLen = 120) {
+  const cleaned = String(raw ?? "").replace(/<!--[\s\S]*?-->/g, " ").replace(/<!--[\s\S]*$/g, " ").replace(/```[\s\S]*?```/g, " ").replace(/!\[[^\]]*\]\([^)]*\)/g, " ").replace(/\[([^\]]+)\]\([^)]*\)/g, "$1").replace(/(?:^|[\s「"'(])#{1,6}\s+/g, (m) => m.startsWith("#") ? " " : m[0]).replace(/[*_~`>|]/g, " ").replace(/^\s*[-+]\s+/gm, "").replace(/\s+/g, " ").trim();
+  return cleanText(cleaned, maxLen);
+}
+function formatPrStatusFromMeta(meta, lang) {
+  const hints = [];
+  if (meta.reviewDecision === "CHANGES_REQUESTED") hints.push(t(lang, "\u9700\u6309 Review \u4FEE\u6539", "Changes requested"));
+  if (meta.reviewDecision === "APPROVED") hints.push(t(lang, "\u5DF2 Approved", "Approved"));
+  if (meta.mergeStateStatus === "DIRTY") hints.push(t(lang, "\u5B58\u5728\u5408\u5E76\u51B2\u7A81", "Merge conflict"));
+  const failed = Number(meta.failedCheckCount ?? 0);
+  if (failed > 0) hints.push(t(lang, `CI \u5931\u8D25 ${failed} \u9879`, `${failed} failing CI check(s)`));
+  if (meta.isDraft) hints.push("Draft");
+  const labels = Array.isArray(meta.labels) ? meta.labels.map(String).filter(Boolean) : [];
+  if (labels.length > 0 && hints.length < 2) {
+    hints.push(`${t(lang, "\u6807\u7B7E", "Labels")}: ${labels.slice(0, 2).join(", ")}`);
+  }
+  return hints.length > 0 ? hints.join(" \xB7 ") : t(lang, "\u7B49\u5F85\u8BC4\u5BA1", "Awaiting review");
+}
 function deriveDidAndStopped(thread, lang = "zh") {
   const now = Date.now();
   const topPr = thread.signals.find((s) => s.ecosystem === "github" && (s.kind === "pr" || s.kind === "review"));
@@ -954,41 +985,44 @@ function deriveDidAndStopped(thread, lang = "zh") {
     const meta = topPr.rawMeta ?? {};
     const prRef = topPr.sourceRef || thread.repo;
     const hName = latestSess ? sourceTagLabel(latestSess.harness, lang) : "";
+    const prStatusText = formatPrStatusFromMeta(meta, lang);
     didSummary = latestSess ? t(
       lang,
       `\u5DF2\u5728 ${hName} \u63A8\u8FDB ${prRef}\uFF1A${cleanText(latestSess.lastUserPrompt || latestSess.title, 76)}`,
       `Worked on ${prRef} in ${hName}: ${cleanText(latestSess.lastUserPrompt || latestSess.title, 76)}`
     ) : t(
       lang,
-      `\u5DF2\u63D0\u4EA4\u5E76\u8FFD\u8E2A ${prRef}\uFF08${cleanText(topPr.summary, 64)}\uFF09`,
-      `Tracking ${prRef} (${cleanText(topPr.summary, 64)})`
+      `\u5DF2\u63D0\u4EA4\u5E76\u8FFD\u8E2A ${prRef}\uFF08${prStatusText}\uFF09`,
+      `Tracking ${prRef} (${prStatusText})`
     );
+    const labelsList = Array.isArray(meta.labels) ? meta.labels.map((l) => String(l).toLowerCase()) : [];
+    const awaitingAuthor = meta.reviewDecision === "CHANGES_REQUESTED" || labelsList.some((l) => l.includes("awaiting-author") || l.includes("changes"));
     if (meta.mergeStateStatus === "DIRTY") {
       stoppedAt = t(
         lang,
-        "\u505C\u5728\u8FDC\u7AEF\u5206\u652F\u5408\u5E76\u51B2\u7A81\uFF1A\u53EF\u5148\u7531\u52A9\u624B\u672C\u5730\u62C9\u53D6\u5E76\u6392\u67E5\u51B2\u7A81\u6587\u4EF6\uFF0C\u4FEE\u590D\u540E\u518D\u7531\u4F60\u786E\u8BA4\u63A8\u9001",
-        "Paused on merge conflict: assistant can inspect/resolve locally first; git push awaits your approval"
+        "\u68C0\u6D4B\u5230\u4E0E\u4E3B\u5E72\u5B58\u5728\u5408\u5E76\u51B2\u7A81\uFF0C\u5F85\u81EA\u4E3B\u5728\u672C\u5730\u62C9\u53D6\u89E3\u51B3\u51B2\u7A81\u5E76\u8DD1\u901A\u9A8C\u8BC1\uFF08\u5B8C\u6210\u540E\u518D\u63D0\u8BF7\u786E\u8BA4\u63A8\u9001\uFF09",
+        "Merge conflict detected \u2014 queued for autonomous local resolution & verification before push approval"
       );
-    } else if (meta.reviewDecision === "CHANGES_REQUESTED" || /awaiting-author/i.test(String(topPr.summary))) {
+    } else if (awaitingAuthor) {
       stoppedAt = t(
         lang,
-        "\u505C\u5728\u7B49\u5F85\u4F5C\u8005\u54CD\u5E94 Review \u610F\u89C1\uFF1A\u53EF\u5148\u672C\u5730\u6392\u67E5\u5E76\u51C6\u5907\u4FEE\u6539\u65B9\u6848\uFF0C\u63A8\u9001 PR \u524D\u4EA4\u7531\u4F60\u786E\u8BA4",
-        "Paused awaiting author response to review feedback: can prepare local fix first; pushing PR awaits approval"
+        "\u6536\u5230\u5BA1\u7A3F\u4EBA\u4FEE\u6539\u610F\u89C1\uFF0C\u5F85\u81EA\u4E3B\u5728\u672C\u5730\u5B8C\u6210\u4FEE\u6539/\u8349\u7A3F\u4E0E\u6D4B\u8BD5\u9A8C\u8BC1\uFF08\u5B8C\u6210\u540E\u518D\u63D0\u8BF7\u786E\u8BA4\u66F4\u65B0 PR\uFF09",
+        "Review feedback received \u2014 queued for autonomous local fix/draft & verification before PR update"
       );
     } else if (Number(meta.failedCheckCount ?? 0) > 0) {
       stoppedAt = t(
         lang,
-        `\u505C\u5728 CI \u68C0\u67E5\u5931\u8D25\uFF08${meta.failedCheckCount} \u9879\uFF09\uFF1A\u53EF\u7531\u52A9\u624B\u5148\u672C\u5730\u590D\u73B0\u4E0E\u4FEE\u590D\u9A8C\u8BC1\uFF0C\u518D\u5F85\u4F60\u786E\u8BA4\u63D0\u4EA4`,
-        `Paused on ${meta.failedCheckCount} failing CI check(s): can reproduce/fix locally; push awaits your approval`
+        `CI \u68C0\u67E5\u5931\u8D25\uFF08${meta.failedCheckCount} \u9879\uFF09\uFF0C\u5F85\u81EA\u4E3B\u5728\u672C\u5730\u590D\u73B0\u4FEE\u590D\u5E76\u9A8C\u8BC1\u901A\u8FC7\uFF08\u5B8C\u6210\u540E\u518D\u63D0\u8BF7\u786E\u8BA4\u63A8\u9001\uFF09`,
+        `${meta.failedCheckCount} failing CI check(s) \u2014 queued for autonomous local fix & test pass before push`
       );
     } else if (topPr.kind === "review") {
       stoppedAt = t(
         lang,
-        "\u505C\u5728\u7B49\u5F85\u4F60\u5B8C\u6210\u4EE3\u7801\u8BC4\u5BA1\u610F\u89C1\uFF08\u5916\u90E8\u63D0\u4EA4 Review \u9700\u4F60\u62CD\u677F\uFF09",
-        "Waiting for your code review decision (submitting external review requires your approval)"
+        "\u7B49\u5F85\u4F60\u5B8C\u6210\u4EE3\u7801\u8BC4\u5BA1\uFF08\u53EF\u5148\u7531\u52A9\u624B\u672C\u5730\u901A\u8BFB diff \u6574\u7406\u8BC4\u5BA1\u8981\u70B9\uFF0C\u5916\u90E8\u63D0\u4EA4 Review \u9700\u4F60\u62CD\u677F\uFF09",
+        "Waiting for your code review (assistant can prepare local diff notes; submitting review awaits approval)"
       );
     } else {
-      stoppedAt = t(lang, "PR \u5DF2\u63D0\u4EA4\uFF0C\u505C\u5728\u7B49\u5F85\u4E0A\u6E38 Maintainer \u8BC4\u5BA1\u53CD\u9988", "PR submitted \u2014 waiting for upstream maintainer review");
+      stoppedAt = t(lang, "PR \u68C0\u67E5\u6B63\u5E38\uFF0C\u7B49\u5F85\u4E0A\u6E38 Maintainer \u8BC4\u5BA1\u53CD\u9988", "PR checks healthy \u2014 waiting for upstream maintainer review");
     }
   } else if (dirty) {
     const modCount = Number(dirty.rawMeta?.modifiedCount ?? 0);
@@ -1084,26 +1118,28 @@ function proposeAutonomousMissions(db2, persona, threads, lang = "zh") {
     const autoTrackTag = t(lang, "\u81EA\u4E3B\u8FFD\u8E2A", "Auto-Tracked");
     if (!sourceTags.includes(autoTrackTag) && !existing) sourceTags.push(autoTrackTag);
     let externalAction = existing?.externalAction ?? null;
-    if (!externalAction && topPr && thread.priority === "P0") {
-      externalAction = {
-        type: "submit_pr",
-        label: t(lang, "\u786E\u8BA4\u63A8\u9001\u5E76\u66F4\u65B0 PR", "Approve Push & Update PR"),
-        preview: t(
-          lang,
-          `\u672C\u5730\u6392\u67E5\u5E76\u5B8C\u6210\u9A8C\u8BC1\u540E\uFF0C\u9700\u7531\u4F60\u786E\u8BA4\u63A8\u9001\u5206\u652F\u5230 ${topPr.sourceRef}`,
-          `After local verification, confirm pushing branch updates to ${topPr.sourceRef}`
-        ),
-        commandHint: topPr.url
-      };
-    } else if (!externalAction && aheadBranch) {
+    const isCleanUnpushed = Boolean(aheadBranch && !dirty);
+    const isIncomingReview = Boolean(topPr && topPr.kind === "review");
+    if (!externalAction && isCleanUnpushed && aheadBranch) {
       externalAction = {
         type: "git_push",
         label: t(lang, "\u786E\u8BA4\u63A8\u9001\u672C\u5730\u63D0\u4EA4", "Approve git push"),
         preview: t(
           lang,
-          `${repoNameFromCwd(thread.cwd) || thread.title} \u9886\u5148\u8FDC\u7AEF ${aheadBranch.rawMeta?.ahead ?? 1} \u6B21\u63D0\u4EA4\uFF0C\u7B49\u5F85\u4F60\u786E\u8BA4 git push`,
-          `${repoNameFromCwd(thread.cwd) || thread.title} is ${aheadBranch.rawMeta?.ahead ?? 1} commit(s) ahead \u2014 awaiting git push approval`
+          `${repoNameFromCwd(thread.cwd) || thread.title} \u5DE5\u4F5C\u533A\u5E72\u51C0\u4E14\u9886\u5148\u8FDC\u7AEF ${aheadBranch.rawMeta?.ahead ?? 1} \u6B21\u63D0\u4EA4\uFF0C\u4EC5\u5269 git push \u5F85\u4F60\u62CD\u677F`,
+          `${repoNameFromCwd(thread.cwd) || thread.title} is clean and ${aheadBranch.rawMeta?.ahead ?? 1} commit(s) ahead \u2014 ready for git push approval`
         )
+      };
+    } else if (!externalAction && isIncomingReview && topPr) {
+      externalAction = {
+        type: "submit_pr",
+        label: t(lang, "\u786E\u8BA4\u63D0\u4EA4\u4EE3\u7801\u8BC4\u5BA1", "Approve PR Review Submission"),
+        preview: t(
+          lang,
+          `${topPr.sourceRef} \u8BF7\u6C42\u4F60\u8BC4\u5BA1\uFF0C\u5916\u90E8\u63D0\u4EA4 Review \u610F\u89C1\u9700\u4F60\u6700\u7EC8\u786E\u8BA4`,
+          `Review requested on ${topPr.sourceRef}; submitting external review awaits your confirmation`
+        ),
+        commandHint: topPr.url
       };
     }
     if (!existing) {
@@ -1112,7 +1148,7 @@ function proposeAutonomousMissions(db2, persona, threads, lang = "zh") {
         anchorKey: thread.anchorKey,
         title: thread.title,
         tier: thread.priority,
-        status: thread.priority === "P0" && externalAction ? "needs_human" : "proposed",
+        status: externalAction ? "needs_human" : "proposed",
         origin: topPr || dirty ? "thread_derived" : "auto_proposed",
         sourceTag: sourceTags[0] ?? t(lang, "\u81EA\u4E3B\u89C4\u5212", "Auto-Planned"),
         sourceTags,
@@ -1131,9 +1167,10 @@ function proposeAutonomousMissions(db2, persona, threads, lang = "zh") {
       db2.upsertMission(mission);
       created += 1;
     } else if (existing.iterations.length === 0) {
+      const nextTier = existing.status === "needs_human" && thread.priority === "P2" ? "P1" : thread.priority;
       db2.upsertMission({
         ...existing,
-        tier: thread.priority,
+        tier: nextTier,
         didSummary,
         stoppedAt,
         alignedGoal: align.alignedGoal,
@@ -1231,10 +1268,10 @@ async function runLocalAutonomousPass(db2, missionId, lang = "zh") {
           }
           const comments = Array.isArray(pr.comments) ? pr.comments : [];
           const reviews = Array.isArray(pr.reviews) ? pr.reviews : [];
-          const latestReview = [...reviews].reverse().find((r) => r.body && String(r.body).trim());
-          const latestComment = comments[comments.length - 1];
+          const latestReview = [...reviews].reverse().find((r) => stripMarkdownNoise(String(r.body ?? ""), 110).length > 4);
+          const latestComment = [...comments].reverse().find((c) => stripMarkdownNoise(String(c.body ?? ""), 110).length > 4);
           const latestFeedback = sanitizeForStorage(
-            cleanText(String(latestReview?.body ?? latestComment?.body ?? ""), 110)
+            stripMarkdownNoise(String(latestReview?.body ?? latestComment?.body ?? ""), 96)
           );
           const failedChecks = (Array.isArray(pr.statusCheckRollup) ? pr.statusCheckRollup : []).filter((c) => ["FAILURE", "ERROR", "TIMED_OUT"].includes(String(c.conclusion || c.state || "").toUpperCase())).map((c) => String(c.name ?? "check"));
           const findings = [];
@@ -1264,7 +1301,21 @@ async function runLocalAutonomousPass(db2, missionId, lang = "zh") {
               localNote = dirtyCount > 0 ? t(lang, `\u672C\u5730\u5DE5\u4F5C\u533A\u6709 ${dirtyCount} \u9879\u672A\u63D0\u4EA4\u6539\u52A8`, `${dirtyCount} uncommitted local file(s)`) : t(lang, "\u672C\u5730\u5DE5\u4F5C\u533A\u5E72\u51C0", "local working tree clean");
             }
           }
-          const needsAction = pr.mergeStateStatus === "DIRTY" || pr.reviewDecision === "CHANGES_REQUESTED" || failedChecks.length > 0 || mission.tier === "P0";
+          const hasReviewActionFeedback = pr.reviewDecision === "CHANGES_REQUESTED" || /\b(please|issue found|fix|conflict|de-noise|change|nit|update)\b/i.test(latestFeedback);
+          const needsLocalFix = pr.mergeStateStatus === "DIRTY" || failedChecks.length > 0 || hasReviewActionFeedback || mission.tier === "P0";
+          const stoppedSpecific = pr.mergeStateStatus === "DIRTY" ? t(
+            lang,
+            `\u4E0E ${pr.baseRefName || "main"} \u5B58\u5728\u5408\u5E76\u51B2\u7A81\uFF0C\u5F85\u52A9\u624B\u5728\u672C\u5730\u62C9\u53D6\u89E3\u51B3\u5E76\u8DD1\u901A\u6D4B\u8BD5\uFF08\u5B8C\u6210\u540E\u518D\u4EA4\u7531\u4F60\u786E\u8BA4\u63A8\u9001\uFF09`,
+            `Merge conflict against ${pr.baseRefName || "main"} \u2014 ready for autonomous local resolution & tests before push approval`
+          ) : failedChecks.length > 0 ? t(
+            lang,
+            `CI \u5931\u8D25\uFF08${failedChecks.slice(0, 2).join(", ")}\uFF09\uFF0C\u5F85\u52A9\u624B\u5728\u672C\u5730\u590D\u73B0\u4FEE\u590D\u5E76\u9A8C\u8BC1\u901A\u8FC7\u540E\u518D\u4EA4\u7531\u4F60\u786E\u8BA4\u63A8\u9001`,
+            `Failing CI (${failedChecks.slice(0, 2).join(", ")}) \u2014 ready for autonomous local fix & verification before push approval`
+          ) : hasReviewActionFeedback ? t(
+            lang,
+            "\u6536\u5230\u5BA1\u7A3F/\u8BC4\u8BBA\u53CD\u9988\uFF0C\u5F85\u52A9\u624B\u5728\u672C\u5730\u5B8C\u6210\u4FEE\u6539\u6216\u8D77\u8349\u66F4\u65B0\u65B9\u6848\u5E76\u9A8C\u8BC1\uFF08\u5B8C\u6210\u540E\u518D\u4EA4\u7531\u4F60\u786E\u8BA4\u66F4\u65B0 PR\uFF09",
+            "Review feedback received \u2014 ready for autonomous local fix/draft & verification before PR update approval"
+          ) : t(lang, "\u8FDC\u7AEF\u68C0\u67E5\u6B63\u5E38\uFF0C\u7B49\u5F85\u4E0A\u6E38 Maintainer \u8BC4\u5BA1", "Remote checks healthy \u2014 waiting for upstream maintainer review");
           const sep = lang === "zh" ? "\uFF1B" : "; ";
           const updated = db2.appendMissionIteration(
             mission.id,
@@ -1272,31 +1323,18 @@ async function runLocalAutonomousPass(db2, missionId, lang = "zh") {
               hypothesis: t(lang, "\u53EA\u8BFB\u62C9\u53D6 PR \u6700\u65B0\u8BC4\u8BBA\u3001CI \u5931\u8D25\u9879\u4E0E\u51B2\u7A81\u72B6\u6001\uFF0C\u5B9A\u4F4D\u5177\u4F53\u5361\u70B9", "Fetch latest PR comments, CI checks, and merge status to pinpoint blockers"),
               action: t(lang, "\u6267\u884C\u53EA\u8BFB gh pr view + \u672C\u5730 git status \u5BF9\u8D26", "Read-only `gh pr view` + local `git status` check"),
               finding: `${findings.join(sep)}${localNote ? `${sep}${localNote}` : ""}`,
-              decision: needsAction ? "needs_human" : "continue"
+              decision: "continue"
             },
             {
-              status: needsAction ? "needs_human" : "proposed",
-              tier: needsAction ? "P0" : "P1",
+              status: "proposed",
+              tier: needsLocalFix ? "P0" : "P1",
               didSummary: t(
                 lang,
-                `\u5DF2\u81EA\u4E3B\u6392\u67E5 PR \u72B6\u6001\u4E0E\u8BC4\u8BBA\uFF1A${cleanText(findings.join("\uFF1B"), 110)}${localNote ? `\uFF08${localNote}\uFF09` : ""}`,
-                `Inspected PR & comments: ${cleanText(findings.join("; "), 110)}${localNote ? ` (${localNote})` : ""}`
+                `\u5DF2\u6392\u67E5 PR\uFF1A${cleanText(findings.join("\uFF1B"), 104)}${localNote ? `\uFF08${localNote}\uFF09` : ""}`,
+                `Inspected PR: ${cleanText(findings.join("; "), 104)}${localNote ? ` (${localNote})` : ""}`
               ),
-              stoppedAt: needsAction ? t(
-                lang,
-                "\u672C\u5730\u5DF2\u5B9A\u4F4D\u963B\u585E\u70B9\uFF1B\u53EF\u7EE7\u7EED\u300C\u6DF1\u5EA6\u81EA\u4E3B\u95ED\u73AF\u300D\u5728\u672C\u5730\u5206\u652F\u4FEE\u5B8C\u9A8C\u8BC1\uFF0C\u6700\u7EC8 git push / \u66F4\u65B0 PR \u9700\u4F60\u62CD\u677F",
-                'Blocker pinpointed locally; use "Deep Autonomous Loop" to fix & test locally \u2014 final git push / PR update awaits your approval'
-              ) : t(lang, "\u8FDC\u7AEF\u68C0\u67E5\u6B63\u5E38\uFF0C\u505C\u5728\u7B49\u5F85\u4E0A\u6E38 Maintainer \u8BC4\u5BA1", "Remote checks healthy \u2014 waiting for upstream maintainer review"),
-              externalAction: needsAction ? {
-                type: "submit_pr",
-                label: t(lang, "\u786E\u8BA4\u63A8\u9001\u5E76\u66F4\u65B0 PR", "Approve Push & Update PR"),
-                preview: t(
-                  lang,
-                  `\u5F85\u672C\u5730\u4FEE\u590D\u9A8C\u8BC1\u5B8C\u6210\u540E\uFF0C\u7531\u4F60\u51B3\u5B9A\u662F\u5426 push \u5230 ${pr.headRefName || mission.repo}`,
-                  `Confirm pushing verified local fixes to ${pr.headRefName || mission.repo}`
-                ),
-                commandHint: mission.url
-              } : null
+              stoppedAt: stoppedSpecific,
+              externalAction: null
             }
           );
           if (updated) updatedMissions.push(updated);
@@ -1349,37 +1387,38 @@ async function runLocalAutonomousPass(db2, missionId, lang = "zh") {
           `\u5171 ${files.length} \u9879\u672A\u63D0\u4EA4\u6539\u52A8\uFF0C\u96C6\u4E2D\u5728 ${topDirs}${ahead > 0 ? `\uFF1B\u53E6\u6709 ${ahead} \u6B21\u63D0\u4EA4\u672A\u63A8\u9001` : ""}`,
           `${files.length} uncommitted file(s) across ${topDirs}${ahead > 0 ? `; plus ${ahead} unpushed commit(s)` : ""}`
         ) : t(lang, `\u5DE5\u4F5C\u533A\u5E72\u51C0\uFF0C\u6709 ${ahead} \u6B21\u672C\u5730\u63D0\u4EA4\u9886\u5148\u8FDC\u7AEF`, `Clean tree, ${ahead} local commit(s) ahead of remote`);
+        const readyToPushOnly = ahead > 0 && files.length === 0;
         const updated = db2.appendMissionIteration(
           mission.id,
           {
-            hypothesis: t(lang, "\u76D8\u70B9\u672C\u5730\u6539\u52A8\u5206\u5E03\u4E0E\u8FDC\u7AEF\u540C\u6B65\u5DEE\u5F02\uFF0C\u5224\u65AD\u662F\u5426\u9700\u8981\u4EBA\u5DE5\u51B3\u7B56\u6216\u672C\u5730\u9A8C\u8BC1", "Group dirty files by module and check remote divergence"),
+            hypothesis: t(lang, "\u76D8\u70B9\u672C\u5730\u6539\u52A8\u5206\u5E03\u4E0E\u8FDC\u7AEF\u540C\u6B65\u5DEE\u5F02\uFF0C\u5224\u65AD\u662F\u5426\u53EF\u76F4\u63A5\u81EA\u4E3B\u63A8\u8FDB\u6216\u5DF2\u53EF\u63A8\u9001", "Group dirty files by module and check remote divergence"),
             action: t(lang, "\u6267\u884C\u53EA\u8BFB git status \u6A21\u5757\u5F52\u7C7B\u5206\u6790", "Read-only `git status` module grouping"),
             finding,
-            decision: ahead > 0 ? "needs_human" : "continue"
+            decision: readyToPushOnly ? "needs_human" : "continue"
           },
           {
-            status: ahead > 0 ? "needs_human" : "proposed",
+            status: readyToPushOnly ? "needs_human" : "proposed",
             didSummary: t(
               lang,
-              `\u5DF2\u81EA\u4E3B\u76D8\u70B9 ${repoNameFromCwd(mission.cwd)}\uFF1A${finding}`,
+              `\u5DF2\u76D8\u70B9 ${repoNameFromCwd(mission.cwd)}\uFF1A${finding}`,
               `Triaged ${repoNameFromCwd(mission.cwd)}: ${finding}`
             ),
-            stoppedAt: ahead > 0 ? t(
+            stoppedAt: readyToPushOnly ? t(
               lang,
-              `\u505C\u5728\u672C\u5730\u9886\u5148\u8FDC\u7AEF ${ahead} \u6B21\u63D0\u4EA4\uFF1Agit push \u5C5E\u4E8E\u5BF9\u5916\u64CD\u4F5C\uFF0C\u9700\u4F60\u786E\u8BA4\u63A8\u9001`,
-              `Paused ${ahead} commit(s) ahead of remote: git push is external and awaits your approval`
+              `\u672C\u5730\u5DE5\u4F5C\u533A\u5DF2\u5E72\u51C0\u4E14\u9886\u5148\u8FDC\u7AEF ${ahead} \u6B21\u63D0\u4EA4\uFF0C\u4EC5\u5269 git push \u5F85\u4F60\u62CD\u677F`,
+              `Working tree clean & ${ahead} commit(s) ahead \u2014 only git push awaits your approval`
             ) : t(
               lang,
-              "\u505C\u5728\u672C\u5730\u672A\u63D0\u4EA4\u6539\u52A8\u9636\u6BB5\uFF0C\u53EF\u7EE7\u7EED\u89E6\u53D1\u300C\u6DF1\u5EA6\u81EA\u4E3B\u95ED\u73AF\u300D\u505A\u672C\u5730\u4EE3\u7801\u5BA1\u67E5\u4E0E\u6D4B\u8BD5\u9A8C\u8BC1",
-              'Paused on uncommitted local work; trigger "Deep Autonomous Loop" for local review & test verification'
+              "\u672C\u5730\u6709\u8FDB\u884C\u4E2D\u6539\u52A8\uFF0C\u5F85\u81EA\u4E3B\u5B8C\u6210\u4EE3\u7801\u5BA1\u67E5\u3001\u8865\u5168\u8FED\u4EE3\u4E0E\u6D4B\u8BD5\u9A8C\u8BC1\u540E\u518D\u6574\u7406\u4EA4\u4ED8",
+              "Active local changes \u2014 ready for autonomous code review, iteration & test verification"
             ),
-            externalAction: ahead > 0 ? {
+            externalAction: readyToPushOnly ? {
               type: "git_push",
               label: t(lang, "\u786E\u8BA4 git push \u5230\u8FDC\u7AEF", "Approve git push"),
               preview: t(
                 lang,
-                `${repoNameFromCwd(mission.cwd)} \u6709 ${ahead} \u6B21\u672C\u5730\u63D0\u4EA4\u5F85\u63A8\u9001`,
-                `${repoNameFromCwd(mission.cwd)} has ${ahead} local commit(s) ready to push`
+                `${repoNameFromCwd(mission.cwd)} \u5DE5\u4F5C\u533A\u5E72\u51C0\uFF0C\u6709 ${ahead} \u6B21\u672C\u5730\u63D0\u4EA4\u5F85\u63A8\u9001`,
+                `${repoNameFromCwd(mission.cwd)} is clean with ${ahead} local commit(s) ready to push`
               )
             } : null
           }
@@ -1412,30 +1451,78 @@ function launchDeepAutonomousAgent(db2, dataDir2, config, missionId) {
     };
   }
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-  db2.upsertMission({ ...mission, status: "running", updatedAt: nowIso });
+  db2.upsertMission({
+    ...mission,
+    status: "running",
+    stoppedAt: t(
+      lang,
+      "\u6B63\u5728\u672C\u5730\u6C99\u7BB1\u81EA\u4E3B\u6267\u884C\u6392\u67E5\u3001\u4FEE\u590D\u4E0E\u6D4B\u8BD5\u9A8C\u8BC1\u2026",
+      "Autonomously diagnosing, fixing, and verifying in local sandbox\u2026"
+    ),
+    externalAction: null,
+    updatedAt: nowIso
+  });
+  db2.setKv(`last_auto_dispatch:${mission.id}`, nowIso);
+  const logsDir = path5.join(dataDir2, "logs");
+  try {
+    mkdirSync2(logsDir, { recursive: true });
+  } catch {
+  }
+  const safeFile = mission.id.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const logFile = path5.join(logsDir, `${safeFile}.log`);
+  const isPrMission = Boolean(mission.url && /github\.com\/[^/]+\/[^/]+\/pull\/\d+/i.test(mission.url));
+  const taskDirective = isPrMission ? [
+    `TASK EXECUTION PLAYBOOK (GitHub PR \u2014 DO THE REAL LOCAL WORK FIRST):`,
+    `- Inspect full PR comments, reviews, checks, and diff using read-only \`gh pr view\` / \`gh pr diff\`.`,
+    `- If the PR has merge conflicts, failing CI, or requested code changes and a local checkout exists (${mission.cwd || "check workspace"}), ACTUALLY fix the code / resolve conflicts locally and run the repo's build/typecheck/tests across multiple rounds until passing.`,
+    `- If the reviewer asked to improve/de-noise the PR description or reply to a review comment, ACTUALLY read the diff and draft the concise, crisp, human-written PR body or reply locally, saving the exact ready-to-apply preview in \`externalAction.preview\` (and the exact \`gh pr edit\` / \`git push\` command in \`commandHint\`).`,
+    `- ONLY call \`radar_mission_finish(status="needs_human", ...)\` AFTER local fixes/drafts/tests are genuinely completed and ready for final 1-click push or PR edit.`,
+    `- If the PR turns out to need zero action (e.g., bot false positive, already merged, or purely waiting on upstream maintainer), call \`radar_mission_finish(status="completed_silent", ...)\`.`
+  ] : [
+    `TASK EXECUTION PLAYBOOK (Local Workspace / Feature Iteration \u2014 DO THE REAL LOCAL WORK):`,
+    `- Inspect the repository (${mission.cwd || "(no cwd)"}) git diff, status, tests, and recent context.`,
+    `- Autonomously perform safe local work: fix failing tests/type errors, resolve bugs, refine code/docs, or iterate on the aligned feature locally.`,
+    `- Run typecheck / build / unit tests and iterate across multiple rounds until local verification is clean.`,
+    `- If the task is 100% resolved locally with no external side-effect needed, call \`radar_mission_finish(status="completed_silent", ...)\`.`,
+    `- ONLY call \`radar_mission_finish(status="needs_human", ...)\` when local implementation & verification are finished and ready for an external step (git push / submit PR / publish / send message), with the concrete diff/summary preview.`
+  ];
   const prompt = [
     `You are Context Radar's local-only autonomous execution engine (output language: ${lang === "zh" ? "\u7B80\u4F53\u4E2D\u6587" : "English"}).`,
-    `Autonomously advance this mission:`,
+    `DO NOT stop prematurely after merely identifying a problem \u2014 ACTUALLY solve, fix, draft, and verify everything locally first!`,
+    ``,
+    `MISSION:`,
     `- Mission ID: ${mission.id}`,
     `- Title: ${mission.title}`,
     `- Aligned North Star Goal: ${mission.alignedGoal} (${mission.alignmentScore}%)`,
     `- Working Directory: ${mission.cwd || "(none)"}`,
     `- Repo / Link: ${mission.repo || mission.url || "(none)"}`,
     `- Done so far: ${mission.didSummary}`,
-    `- Currently paused at: ${mission.stoppedAt}`,
+    `- Previous state: ${mission.stoppedAt}`,
+    ``,
+    ...taskDirective,
     ``,
     `STRICT RED LINES (NEVER VIOLATE):`,
-    `1. NEVER perform external side effects: NO git push, NO creating/updating/commenting/merging GitHub PRs or Issues, NO sending Feishu/emails, NO publishing packages/artifacts, NO placing orders/payments.`,
+    `1. NEVER execute external side effects: NO \`git push\`, NO \`gh pr edit\` / \`gh pr comment\` / \`gh pr create\` / \`gh pr merge\`, NO sending Feishu/emails, NO publishing packages/artifacts, NO placing orders/payments.`,
     `2. NEVER upload any user code, transcripts, or personal data to external services.`,
     ``,
-    `AUTONOMOUS LOOP PROTOCOL:`,
-    `1. For all safe local investigation, code reading, log inspection, and local typecheck/test verification, iterate autonomously across multiple rounds.`,
-    `2. Log each round via radar_mission_log_step(missionId="${mission.id}", ...). When a round surfaces a new local question, continue to the next round.`,
-    `3. Finish by calling radar_mission_finish(missionId="${mission.id}", ...):`,
-    `   - Use status="completed_silent" if completely solved locally with nothing requiring human follow-up.`,
-    `   - Use status="needs_human" if stopped at an external side-effect gate, providing crisp didSummary, stoppedAt, and externalAction preview.`
+    `REPORTING PROTOCOL:`,
+    `1. Log each real investigation/fix/test round via \`radar_mission_log_step(missionId="${mission.id}", ...)\`.`,
+    `2. Always finish by calling \`radar_mission_finish(missionId="${mission.id}", ...)\` with a concrete \`didSummary\` (what you ACTUALLY fixed/verified/drafted) and \`stoppedAt\` (either silently resolved, or ready for the final external approval step).`
   ].join("\n");
-  const args = [...agy.prefixArgs, "-p", prompt, "--sandbox", "--effort", "medium", "--print-timeout", "8m"];
+  const args = [
+    ...agy.prefixArgs,
+    "-p",
+    prompt,
+    "--sandbox",
+    "--mode",
+    "accept-edits",
+    "--effort",
+    "medium",
+    "--print-timeout",
+    "10m",
+    "--log-file",
+    logFile
+  ];
   if (mission.cwd && existsSync4(mission.cwd)) {
     args.push("--add-dir", mission.cwd);
   }
@@ -1446,7 +1533,42 @@ function launchDeepAutonomousAgent(db2, dataDir2, config, missionId) {
     windowsHide: true,
     env: {
       ...process.env,
-      CONTEXT_RADAR_DATA_DIR: dataDir2
+      CONTEXT_RADAR_DATA_DIR: dataDir2,
+      CONTEXT_RADAR_INSIDE_WORKER: "1"
+    }
+  });
+  child.on("exit", (code) => {
+    try {
+      const latest = db2.getMission(mission.id);
+      if (!latest || latest.status !== "running") return;
+      let tailNote = "";
+      if (existsSync4(logFile)) {
+        const rawLog = readFileSync3(logFile, "utf8");
+        const lastLine = rawLog.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(-3).join(" ");
+        tailNote = sanitizeForStorage(stripMarkdownNoise(lastLine, 120));
+      }
+      db2.appendMissionIteration(
+        mission.id,
+        {
+          hypothesis: t(lang, "\u786E\u8BA4\u540E\u53F0\u6C99\u7BB1\u81EA\u4E3B\u6267\u884C\u9000\u51FA\u72B6\u6001", "Verify sandboxed autonomous worker completion"),
+          action: t(lang, "\u672C\u5730\u6C99\u7BB1\u81EA\u4E3B\u6267\u884C\u7ED3\u675F", "Sandboxed autonomous run exited"),
+          finding: tailNote || t(
+            lang,
+            `\u540E\u53F0\u6C99\u7BB1\u8FDB\u7A0B\u5DF2\u9000\u51FA\uFF08exit=${code ?? "unknown"}\uFF09\uFF0C\u672A\u5199\u5165\u6700\u7EC8\u5B8C\u6210\u72B6\u6001`,
+            `Sandboxed worker exited (code=${code ?? "unknown"}) without calling radar_mission_finish`
+          ),
+          decision: "continue"
+        },
+        {
+          status: "proposed",
+          stoppedAt: t(
+            lang,
+            "\u672C\u8F6E\u6C99\u7BB1\u6267\u884C\u5DF2\u7ED3\u675F\uFF0C\u53EF\u70B9\u300C\u81EA\u4E3B\u4FEE\u590D\u300D\u7EE7\u7EED\u4E0B\u4E00\u8F6E\u6216\u70B9\u300C\u5BF9\u8BDD\u300D\u5207\u5165\u534F\u540C",
+            'Sandbox round ended \u2014 click "Fix Locally" to retry or "Chat" to collaborate'
+          )
+        }
+      );
+    } catch {
     }
   });
   child.unref();
@@ -1454,10 +1576,50 @@ function launchDeepAutonomousAgent(db2, dataDir2, config, missionId) {
     started: true,
     message: t(
       lang,
-      `\u5DF2\u542F\u52A8\u6C99\u7BB1\u81EA\u4E3B\u95ED\u73AF\u5F15\u64CE\u63A8\u8FDB\u300C${cleanText(mission.title, 36)}\u300D\uFF0C\u5B8C\u6210\u540E\u5C06\u81EA\u52A8\u66F4\u65B0\u4FA7\u680F\u5361\u7247\u3002`,
-      `Started sandboxed autonomous loop for "${cleanText(mission.title, 36)}"; card will update automatically.`
+      `\u5DF2\u542F\u52A8\u672C\u5730\u6C99\u7BB1\u81EA\u4E3B\u4FEE\u590D/\u63A8\u8FDB\u300C${cleanText(mission.title, 34)}\u300D\uFF0C\u5C06\u81EA\u52A8\u6267\u884C\u5E76\u66F4\u65B0\u5361\u7247\u3002`,
+      `Started autonomous sandbox execution for "${cleanText(mission.title, 34)}"; card updates automatically.`
     )
   };
+}
+function dispatchAutonomousWorkers(db2, dataDir2, config, options = {}) {
+  if (!config.autonomousHeadlessEnabled) return 0;
+  if (process.env.CONTEXT_RADAR_INSIDE_WORKER === "1" || process.env.CONTEXT_RADAR_DISABLE_AUTO_DISPATCH === "1" || process.env.NODE_TEST_CONTEXT) {
+    return 0;
+  }
+  const normTmp = path5.resolve(os2.tmpdir()).toLowerCase();
+  const normData = path5.resolve(dataDir2).toLowerCase();
+  if (normData.startsWith(normTmp)) return 0;
+  if (!resolveCommand("agy")) return 0;
+  const maxConcurrent = options.maxConcurrent ?? 2;
+  const cooldownHours = options.cooldownHours ?? 6;
+  const allMissions = db2.listMissions({ limit: 40 });
+  const now = Date.now();
+  let activeRunning = 0;
+  for (const m of allMissions) {
+    if (m.status === "running") {
+      const mins = (now - Date.parse(m.updatedAt)) / 6e4;
+      if (Number.isFinite(mins) && mins > 15) {
+        db2.upsertMission({ ...m, status: "proposed", updatedAt: new Date(now).toISOString() });
+      } else {
+        activeRunning += 1;
+      }
+    }
+  }
+  const slots = Math.max(0, maxConcurrent - activeRunning);
+  if (slots === 0) return 0;
+  const candidates = allMissions.filter((m) => m.status === "proposed").filter((m) => {
+    const lastDispatch = db2.getKv(`last_auto_dispatch:${m.id}`);
+    if (lastDispatch && hoursSince(lastDispatch, now) < cooldownHours) return false;
+    const isActionablePr = Boolean(m.url && /github\.com\/[^/]+\/[^/]+\/pull\/\d+/i.test(m.url) && m.tier === "P0");
+    const isPinnedGoal = m.anchorKey.startsWith("goal-mission:");
+    return isActionablePr || isPinnedGoal;
+  }).sort((a, b) => tierRank(b.tier) - tierRank(a.tier) || b.alignmentScore - a.alignmentScore).slice(0, slots);
+  let launched = 0;
+  for (const m of candidates) {
+    const res = launchDeepAutonomousAgent(db2, dataDir2, config, m.id);
+    if (res.started) launched += 1;
+  }
+  return launched;
 }
 function tierRank(p) {
   return p === "P0" ? 3 : p === "P1" ? 2 : 1;
@@ -1478,6 +1640,8 @@ function buildFeedCards(db2, threads, persona, lang = "zh") {
     const linkedThread = threadByAnchor.get(m.anchorKey);
     usedAnchors.add(m.anchorKey);
     const pinned = Boolean(itemState?.pinned);
+    const runningAgeMin = (Date.now() - Date.parse(m.updatedAt)) / 6e4;
+    const isRunning = m.status === "running" && (!Number.isFinite(runningAgeMin) || runningAgeMin <= 15);
     const stage = m.status === "completed_silent" ? "completed_silent" : m.status === "needs_human" || Boolean(m.externalAction) ? "needs_human" : "autonomous";
     const hasCjk = /[\u4e00-\u9fff]/.test(`${m.didSummary} ${m.stoppedAt}`);
     const langMismatch = lang === "en" && hasCjk || lang === "zh" && !hasCjk && /[A-Za-z]/.test(m.didSummary);
@@ -1508,30 +1672,35 @@ function buildFeedCards(db2, threads, persona, lang = "zh") {
         `Local inspection complete; external action on ${m.repo || m.title} awaits your confirmation`
       )
     } : m.externalAction;
+    const cardTier = stage === "needs_human" && m.tier === "P2" ? "P1" : m.tier;
     const defaultAutoTag = t(lang, "\u81EA\u4E3B\u89C4\u5212", "Autonomous");
     const card = {
       id: m.id,
       anchorKey: m.anchorKey,
       missionId: m.id,
-      tier: m.tier,
+      tier: cardTier,
       stage,
       title: linkedThread && langMismatch ? linkedThread.title : m.title,
-      didSummary: localizedDid,
-      stoppedAt: localizedStopped,
+      didSummary: stripMarkdownNoise(localizedDid, 140),
+      stoppedAt: stripMarkdownNoise(localizedStopped, 140),
       sourceTag: localizedTags[0] || defaultAutoTag,
       sourceTags: localizedTags.length > 0 ? localizedTags : [defaultAutoTag],
       alignedGoal: reAlign.alignedGoal,
       alignmentScore: reAlign.score,
       pinned,
+      isRunning,
       updatedAt: m.updatedAt,
       cwd: m.cwd || linkedThread?.cwd || "",
       repo: m.repo || linkedThread?.repo || "",
       url: m.url || linkedThread?.evidence.find((e) => /^https?:\/\//i.test(e.url))?.url || "",
       externalAction: localizedExt,
-      iterations: m.iterations,
+      iterations: m.iterations.map((it) => ({
+        ...it,
+        finding: stripMarkdownNoise(it.finding, 220)
+      })),
       evidence: linkedThread?.evidence ?? (m.url ? [{ label: m.repo || t(lang, "\u67E5\u770B\u6765\u6E90", "Source"), kind: "link", url: m.url, timestamp: m.updatedAt, source: m.sourceTag }] : []),
       sessionIds: linkedThread?.sessions.map((s) => s.id) ?? [],
-      score: (pinned ? 300 : 0) + (stage === "needs_human" ? 120 : stage === "autonomous" ? 70 : 10) + tierRank(m.tier) * 40 + Math.round(reAlign.score * 0.35)
+      score: (pinned ? 300 : 0) + (m.status === "running" ? 150 : 0) + (stage === "needs_human" ? 120 : stage === "autonomous" ? 70 : 10) + tierRank(cardTier) * 40 + Math.round(reAlign.score * 0.35)
     };
     if (stage === "completed_silent") {
       silentCompleted.push(card);
@@ -1544,7 +1713,8 @@ function buildFeedCards(db2, threads, persona, lang = "zh") {
     const align = scoreGoalAlignment(`${tThread.title} ${tThread.whyNow}`, tThread.repo, tThread.cwd, persona, lang);
     const sourceTags = tThread.sourceTags.length > 0 ? tThread.sourceTags : deriveThreadSourceTags(tThread, lang);
     const { didSummary, stoppedAt } = tThread.didSummary ? { didSummary: tThread.didSummary, stoppedAt: tThread.stoppedAt } : deriveDidAndStopped(tThread, lang);
-    const stage = tThread.priority === "P0" ? "needs_human" : "tracking";
+    const hasIncomingReview = tThread.signals.some((s) => s.kind === "review");
+    const stage = hasIncomingReview ? "needs_human" : tThread.priority === "P0" ? "autonomous" : "tracking";
     activeCards.push({
       id: `thread:${tThread.anchorKey}`,
       anchorKey: tThread.anchorKey,
@@ -1552,8 +1722,8 @@ function buildFeedCards(db2, threads, persona, lang = "zh") {
       tier: tThread.priority,
       stage,
       title: tThread.title,
-      didSummary,
-      stoppedAt,
+      didSummary: stripMarkdownNoise(didSummary, 140),
+      stoppedAt: stripMarkdownNoise(stoppedAt, 140),
       sourceTag: sourceTags[0] ?? sourceTagLabel("workspace", lang),
       sourceTags,
       alignedGoal: align.alignedGoal,
@@ -2075,13 +2245,13 @@ async function collectGithub(db2, config, langOverride) {
 }
 
 // src/collectors/google.ts
-import { existsSync as existsSync5, readFileSync as readFileSync3, writeFileSync as writeFileSync2 } from "node:fs";
+import { existsSync as existsSync5, readFileSync as readFileSync4, writeFileSync as writeFileSync2 } from "node:fs";
 async function getValidGoogleToken(dataDir2, config) {
   const file = googleTokenPath(dataDir2);
   if (!existsSync5(file)) return null;
   let tokens;
   try {
-    tokens = JSON.parse(readFileSync3(file, "utf8"));
+    tokens = JSON.parse(readFileSync4(file, "utf8"));
   } catch {
     return null;
   }
@@ -2393,15 +2563,15 @@ function dedupeById(items) {
 }
 
 // src/collectors/sessions.ts
-import { existsSync as existsSync6, openSync, readFileSync as readFileSync4, readSync, readdirSync as readdirSync2, statSync as statSync2, closeSync } from "node:fs";
-import os2 from "node:os";
-import path5 from "node:path";
+import { existsSync as existsSync6, openSync, readFileSync as readFileSync5, readSync, readdirSync as readdirSync2, statSync as statSync2, closeSync } from "node:fs";
+import os3 from "node:os";
+import path6 from "node:path";
 var MAX_BYTES_FULL_READ = 12 * 1024 * 1024;
 var MAX_TURNS_STORED = 48;
 var MAX_TURN_LEN = 1800;
 function readBoundedUtf8(filePath, size) {
   if (size <= MAX_BYTES_FULL_READ) {
-    return readFileSync4(filePath, "utf8");
+    return readFileSync5(filePath, "utf8");
   }
   const headBytes = 96 * 1024;
   const tailBytes = 2 * 1024 * 1024;
@@ -2429,7 +2599,7 @@ function walkJsonl(dir, harness, out, maxDepth = 5, depth = 0) {
     return;
   }
   for (const entry of entries) {
-    const full = path5.join(dir, entry.name);
+    const full = path6.join(dir, entry.name);
     if (entry.isDirectory()) {
       if (entry.name === "node_modules" || entry.name === ".git") continue;
       walkJsonl(full, harness, out, maxDepth, depth + 1);
@@ -2454,7 +2624,7 @@ function discoverAntigravityBrain(baseDir, harness, out) {
   }
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
-    const compact = path5.join(baseDir, entry.name, ".system_generated", "logs", "transcript.jsonl");
+    const compact = path6.join(baseDir, entry.name, ".system_generated", "logs", "transcript.jsonl");
     if (!existsSync6(compact)) continue;
     try {
       const st = statSync2(compact);
@@ -2466,13 +2636,13 @@ function discoverAntigravityBrain(baseDir, harness, out) {
   }
 }
 function discoverSessionFiles(maxAgeDays) {
-  const home = os2.homedir();
+  const home = os3.homedir();
   const discovered = [];
-  discoverAntigravityBrain(path5.join(home, ".gemini", "antigravity", "brain"), "antigravity", discovered);
-  discoverAntigravityBrain(path5.join(home, ".gemini", "antigravity-cli", "brain"), "antigravity-cli", discovered);
-  walkJsonl(path5.join(home, ".codex", "sessions"), "codex", discovered, 5);
-  walkJsonl(path5.join(home, ".claude", "projects"), "claude", discovered, 4);
-  walkJsonl(path5.join(home, ".clawdbot", "agents"), "openclaw", discovered, 4);
+  discoverAntigravityBrain(path6.join(home, ".gemini", "antigravity", "brain"), "antigravity", discovered);
+  discoverAntigravityBrain(path6.join(home, ".gemini", "antigravity-cli", "brain"), "antigravity-cli", discovered);
+  walkJsonl(path6.join(home, ".codex", "sessions"), "codex", discovered, 5);
+  walkJsonl(path6.join(home, ".claude", "projects"), "claude", discovered, 4);
+  walkJsonl(path6.join(home, ".clawdbot", "agents"), "openclaw", discovered, 4);
   const cutoffMs = Date.now() - Math.max(1, maxAgeDays) * 864e5;
   return discovered.filter((f) => f.mtimeMs >= cutoffMs).sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, 320);
 }
@@ -2513,7 +2683,7 @@ function inferWorkspaceCwd(text, workspaceRoots) {
     for (const root of normalizedRoots) {
       if (best.startsWith(`${root.toLowerCase()}/`)) {
         const sub = best.slice(root.length + 1);
-        const diskPath = path5.join(root, sub);
+        const diskPath = path6.join(root, sub);
         if (existsSync6(diskPath)) return diskPath;
       }
     }
@@ -2534,7 +2704,7 @@ function extractTextBlocks(content) {
   return parts.join("\n");
 }
 function parseAntigravityTranscript(filePath, harness, raw, size, mtimeMs, workspaceRoots, cwdHint) {
-  const convId = path5.basename(path5.resolve(path5.dirname(filePath), "../.."));
+  const convId = path6.basename(path6.resolve(path6.dirname(filePath), "../.."));
   const sessionId = `${harness}:${convId}`;
   const turns = [];
   let startedAt = "";
@@ -2620,7 +2790,7 @@ ${pathHints.join("\n")}`;
   };
 }
 function parseCodexTranscript(filePath, raw, size, mtimeMs, workspaceRoots, cwdHint) {
-  let rawId = path5.basename(filePath, ".jsonl");
+  let rawId = path6.basename(filePath, ".jsonl");
   let cwd = cwdHint || "";
   let gitBranch = "";
   let startedAt = "";
@@ -2693,7 +2863,7 @@ function parseCodexTranscript(filePath, raw, size, mtimeMs, workspaceRoots, cwdH
   };
 }
 function parseClaudeTranscript(filePath, raw, size, mtimeMs, workspaceRoots, cwdHint) {
-  let rawId = path5.basename(filePath, ".jsonl");
+  let rawId = path6.basename(filePath, ".jsonl");
   let customTitle = "";
   let cwd = cwdHint || "";
   let gitBranch = "";
@@ -2765,7 +2935,7 @@ function parseClaudeTranscript(filePath, raw, size, mtimeMs, workspaceRoots, cwd
   };
 }
 function parseOpenClawTranscript(filePath, raw, size, mtimeMs, workspaceRoots, cwdHint) {
-  const rawId = path5.basename(filePath, ".jsonl");
+  const rawId = path6.basename(filePath, ".jsonl");
   const sessionId = `openclaw:${rawId}`;
   let startedAt = "";
   let updatedAt = "";
@@ -2883,14 +3053,14 @@ async function collectSessions(db2, config, langOverride) {
 
 // src/collectors/soulfish.ts
 import { existsSync as existsSync7 } from "node:fs";
-import os3 from "node:os";
-import path6 from "node:path";
+import os4 from "node:os";
+import path7 from "node:path";
 import { DatabaseSync } from "node:sqlite";
 async function collectSoulfish(db2, lang = "zh") {
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
-  const sfHome = process.env.DSH_SOUL_FISH_HOME || path6.join(os3.homedir(), ".soul-fish");
-  const sfDbPath = path6.join(sfHome, "soulfish.sqlite");
+  const sfHome = process.env.DSH_SOUL_FISH_HOME || path7.join(os4.homedir(), ".soul-fish");
+  const sfDbPath = path7.join(sfHome, "soulfish.sqlite");
   if (!existsSync7(sfDbPath)) {
     const health = {
       id: "soulfish",
@@ -2987,7 +3157,7 @@ async function collectSoulfish(db2, lang = "zh") {
 
 // src/collectors/workspace.ts
 import { existsSync as existsSync8, readdirSync as readdirSync3 } from "node:fs";
-import path7 from "node:path";
+import path8 from "node:path";
 function parseGithubRepoFromRemote(remoteUrl) {
   const trimmed = remoteUrl.trim();
   const httpsMatch = /github\.com[:/]([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?$/i.exec(trimmed);
@@ -2997,7 +3167,7 @@ function discoverGitRepos(roots, extraCwds) {
   const seen = /* @__PURE__ */ new Set();
   const repos = [];
   const addIfRepo = (dir) => {
-    if (!dir || !existsSync8(path7.join(dir, ".git"))) return;
+    if (!dir || !existsSync8(path8.join(dir, ".git"))) return;
     const key = normalizePath(dir);
     if (seen.has(key)) return;
     seen.add(key);
@@ -3015,7 +3185,7 @@ function discoverGitRepos(roots, extraCwds) {
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
-      const child = path7.join(root, entry.name);
+      const child = path8.join(root, entry.name);
       addIfRepo(child);
     }
   }
@@ -3218,6 +3388,7 @@ async function runFullSync(db2, dataDir2, config, sources) {
   const persona = analyzeUserPersona(db2, config, overrides, lang);
   const missionsProposed = proposeAutonomousMissions(db2, persona, threads, lang);
   const { roundsExecuted } = await runLocalAutonomousPass(db2, void 0, lang);
+  const workersLaunched = dispatchAutonomousWorkers(db2, dataDir2, config);
   return {
     startedAt,
     finishedAt,
@@ -3227,7 +3398,7 @@ async function runFullSync(db2, dataDir2, config, sources) {
     signalsUpserted,
     threadsComputed: threads.length,
     missionsProposed,
-    localRoundsExecuted: roundsExecuted
+    localRoundsExecuted: roundsExecuted + workersLaunched
   };
 }
 async function safeCollect(id, label, db2, lang, fn) {
@@ -3614,15 +3785,15 @@ function ensureAllConnectorsListed(existing, lang) {
 }
 
 // src/db.ts
-import { mkdirSync as mkdirSync2 } from "node:fs";
-import path8 from "node:path";
+import { mkdirSync as mkdirSync3 } from "node:fs";
+import path9 from "node:path";
 import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
 var RadarDB = class {
   db;
   dbPath;
   constructor(dataDir2) {
-    mkdirSync2(dataDir2, { recursive: true });
-    this.dbPath = path8.join(dataDir2, "radar.db");
+    mkdirSync3(dataDir2, { recursive: true });
+    this.dbPath = path9.join(dataDir2, "radar.db");
     this.db = new DatabaseSync2(this.dbPath);
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
     this.migrate();
@@ -4249,11 +4420,11 @@ var db = new RadarDB(dataDir);
 function loadDashboardHtml() {
   const candidates = [
     process.env.CONTEXT_RADAR_HTML,
-    path9.join(import.meta.dirname, "dashboard.html"),
-    path9.resolve(import.meta.dirname, "../scripts/dashboard.html")
+    path10.join(import.meta.dirname, "dashboard.html"),
+    path10.resolve(import.meta.dirname, "../scripts/dashboard.html")
   ].filter(Boolean);
   for (const file of candidates) {
-    if (existsSync9(file)) return readFileSync5(file, "utf8");
+    if (existsSync9(file)) return readFileSync6(file, "utf8");
   }
   return "<!doctype html><html><body><h3>Context Radar dashboard.html not built. Run npm run build.</h3></body></html>";
 }
@@ -4274,7 +4445,7 @@ var TOOLS = [
       ui: { resourceUri: DASHBOARD_URI },
       "com.google.antigravity/ui": {
         entrypoints: [
-          { type: "aux_pane", title: "Context Radar" },
+          { type: "aux_pane", title: "Context Radar", hideFloatingComposer: true },
           { type: "global", title: "Context Radar" }
         ]
       }
@@ -4536,7 +4707,7 @@ var TOOLS = [
       properties: {
         missionId: { type: "string" },
         anchorKey: { type: "string" },
-        mode: { type: "string", enum: ["local", "deep"] }
+        mode: { type: "string", enum: ["auto", "local", "deep"] }
       }
     },
     _meta: { ui: { visibility: ["app"] } }
@@ -4672,6 +4843,14 @@ function ensureMissionForCard(anchorKey) {
   db.upsertMission(created);
   return created;
 }
+function slimSnapshotForTransport(snapshot) {
+  return {
+    ...snapshot,
+    missions: [],
+    threads: [],
+    sessions: snapshot.sessions.slice(0, 32)
+  };
+}
 function summarizeSnapshotForModel(snapshot, limit = 8) {
   const lang = snapshot.locale;
   const lines = [
@@ -4709,12 +4888,14 @@ async function callTool(name, rawArgs) {
     case "open_radar_dashboard": {
       if (args.refresh === true || !db.getKv("last_sync_at")) {
         await runFullSync(db, dataDir, config);
+      } else {
+        dispatchAutonomousWorkers(db, dataDir, config);
       }
       const snapshot = buildDashboardSnapshot(db, dataDir, loadConfig(dataDir), args.cwd ? String(args.cwd) : void 0);
       return {
         content: [{ type: "text", text: summarizeSnapshotForModel(snapshot, 6) }],
         structuredContent: {
-          ...snapshot,
+          ...slimSnapshotForTransport(snapshot),
           initialTab: typeof args.tab === "string" ? args.tab : "feed",
           initialQuery: typeof args.query === "string" ? args.query : ""
         }
@@ -4726,9 +4907,9 @@ async function callTool(name, rawArgs) {
       }
       const limit = typeof args.limit === "number" ? Math.max(1, Math.min(25, args.limit)) : 10;
       const snapshot = buildDashboardSnapshot(db, dataDir, loadConfig(dataDir), args.cwd ? String(args.cwd) : void 0);
-      const trimmed = { ...snapshot, feedCards: snapshot.feedCards.slice(0, limit) };
+      const trimmed = { ...slimSnapshotForTransport(snapshot), feedCards: snapshot.feedCards.slice(0, limit) };
       return {
-        content: [{ type: "text", text: summarizeSnapshotForModel(trimmed, limit) }],
+        content: [{ type: "text", text: summarizeSnapshotForModel(snapshot, limit) }],
         structuredContent: trimmed
       };
     }
@@ -4771,7 +4952,7 @@ ${t(lang, "\u5BF9\u5916\u64CD\u4F5C\u7EA2\u7EBF", "External Red Lines")}: ${pers
       const persona = analyzeUserPersona(db, config, overrides, lang);
       const threads = computeThreads(db, { lang });
       proposeAutonomousMissions(db, persona, threads, lang);
-      const snapshot = buildDashboardSnapshot(db, dataDir, config);
+      const snapshot = slimSnapshotForTransport(buildDashboardSnapshot(db, dataDir, config));
       return {
         content: [
           {
@@ -4791,7 +4972,7 @@ ${t(lang, "\u5BF9\u5916\u64CD\u4F5C\u7EA2\u7EBF", "External Red Lines")}: ${pers
       const persona = analyzeUserPersona(db, config, overrides, lang);
       const threads = computeThreads(db, { lang });
       const proposed = args.proposeMissions !== false ? proposeAutonomousMissions(db, persona, threads, lang) : 0;
-      const snapshot = buildDashboardSnapshot(db, dataDir, config);
+      const snapshot = slimSnapshotForTransport(buildDashboardSnapshot(db, dataDir, config));
       return {
         content: [
           {
@@ -4937,22 +5118,24 @@ ${t(lang, "\u5BF9\u5916\u64CD\u4F5C\u7EA2\u7EBF", "External Red Lines")}: ${pers
     }
     case "radar_run_autonomous_loop":
     case "radar_ui_run_mission": {
-      const mode = args.mode === "deep" ? "deep" : "local";
+      const mode = args.mode === "deep" ? "deep" : args.mode === "auto" ? "auto" : "local";
       let missionId = args.missionId ? String(args.missionId) : "";
       if (!missionId && args.anchorKey) {
         const ensured = ensureMissionForCard(String(args.anchorKey));
         if (ensured) missionId = ensured.id;
       }
-      if (mode === "deep" && missionId) {
+      if ((mode === "deep" || mode === "auto") && missionId) {
         const launch = launchDeepAutonomousAgent(db, dataDir, config, missionId);
-        const snapshot2 = buildDashboardSnapshot(db, dataDir, config);
-        return {
-          content: [{ type: "text", text: launch.message }],
-          structuredContent: { ok: launch.started, message: launch.message, snapshot: snapshot2 }
-        };
+        if (launch.started || mode === "deep") {
+          const snapshot2 = slimSnapshotForTransport(buildDashboardSnapshot(db, dataDir, config));
+          return {
+            content: [{ type: "text", text: launch.message }],
+            structuredContent: { ok: launch.started, message: launch.message, snapshot: snapshot2 }
+          };
+        }
       }
       const { updatedMissions, roundsExecuted } = await runLocalAutonomousPass(db, missionId || void 0, lang);
-      const snapshot = buildDashboardSnapshot(db, dataDir, config);
+      const snapshot = slimSnapshotForTransport(buildDashboardSnapshot(db, dataDir, config));
       const message = roundsExecuted > 0 ? t(
         lang,
         `\u5DF2\u5B8C\u6210 ${roundsExecuted} \u8F6E\u672C\u5730\u81EA\u4E3B\u6392\u67E5\uFF0C\u66F4\u65B0\u4E86 ${updatedMissions.length} \u5F20\u5361\u7247\u8FDB\u5EA6\u3002`,
@@ -5017,7 +5200,7 @@ ${transcript}`
     case "radar_ui_sync": {
       const sources = Array.isArray(args.sources) ? args.sources : void 0;
       const report = await runFullSync(db, dataDir, config, sources);
-      const snapshot = buildDashboardSnapshot(db, dataDir, loadConfig(dataDir));
+      const snapshot = slimSnapshotForTransport(buildDashboardSnapshot(db, dataDir, loadConfig(dataDir)));
       const text = t(
         lang,
         `\u540C\u6B65\u5B8C\u6210\uFF08${report.durationMs}ms\uFF09\uFF1A\u65B0\u7D22\u5F15\u4F1A\u8BDD ${report.sessionsIndexed} \u6761\uFF0C\u672C\u5730\u81EA\u4E3B\u81EA\u68C0 ${report.localRoundsExecuted} \u8F6E\uFF0C\u5361\u7247 ${snapshot.feedCards.length} \u5F20\uFF08\u9700\u62CD\u677F ${snapshot.counts.needsHuman}\uFF0C\u5DF2\u9759\u9ED8\u5B8C\u6210 ${snapshot.counts.completedSilent}\uFF09\u3002`,
@@ -5173,13 +5356,14 @@ ${transcript}`
         };
       }
       applyItemAction(targetKey, action, typeof args.snoozeHours === "number" ? args.snoozeHours : 24);
-      const snapshot = buildDashboardSnapshot(db, dataDir, config);
+      const snapshot = slimSnapshotForTransport(buildDashboardSnapshot(db, dataDir, config));
       return {
         content: [{ type: "text", text: t(lang, `\u5DF2\u5BF9 ${targetKey} \u6267\u884C ${action}\u3002`, `Applied ${action} on ${targetKey}.`) }],
         structuredContent: { ok: true, snapshot }
       };
     }
     case "radar_ui_snapshot": {
+      dispatchAutonomousWorkers(db, dataDir, config);
       const snapshot = buildDashboardSnapshot(
         db,
         dataDir,
@@ -5189,7 +5373,7 @@ ${transcript}`
       );
       return {
         content: [{ type: "text", text: summarizeSnapshotForModel(snapshot, 5) }],
-        structuredContent: snapshot
+        structuredContent: slimSnapshotForTransport(snapshot)
       };
     }
     case "radar_ui_save_config": {
@@ -5210,7 +5394,7 @@ ${transcript}`
         patch.maxSessionAgeDays = Math.min(180, Math.round(args.maxSessionAgeDays));
       }
       const next = saveConfig(dataDir, patch);
-      const snapshot = buildDashboardSnapshot(db, dataDir, next);
+      const snapshot = slimSnapshotForTransport(buildDashboardSnapshot(db, dataDir, next));
       return {
         content: [{ type: "text", text: "Local configuration saved." }],
         structuredContent: { ok: true, snapshot }
@@ -5253,7 +5437,8 @@ async function handleRequest(msg) {
                 uri: DASHBOARD_URI,
                 name: "Context Radar Side Pane",
                 description: "Local-first proactive side pane with tiered cards, user persona, and autonomous loop",
-                mimeType: MCP_APP_MIME
+                mimeType: MCP_APP_MIME,
+                _meta: { ui: { prefersBorder: false } }
               }
             ]
           }
@@ -5266,7 +5451,16 @@ async function handleRequest(msg) {
         return {
           jsonrpc: "2.0",
           id,
-          result: { contents: [{ uri: DASHBOARD_URI, mimeType: MCP_APP_MIME, text: loadDashboardHtml() }] }
+          result: {
+            contents: [
+              {
+                uri: DASHBOARD_URI,
+                mimeType: MCP_APP_MIME,
+                text: loadDashboardHtml(),
+                _meta: { ui: { prefersBorder: false } }
+              }
+            ]
+          }
         };
       }
       default:
@@ -5335,3 +5529,17 @@ process.on("SIGINT", () => {
   db.close();
   process.exit(0);
 });
+var bootDispatchTimer = setTimeout(() => {
+  try {
+    dispatchAutonomousWorkers(db, dataDir, loadConfig(dataDir));
+  } catch {
+  }
+}, 4e3);
+bootDispatchTimer.unref();
+var periodicDispatchTimer = setInterval(() => {
+  try {
+    dispatchAutonomousWorkers(db, dataDir, loadConfig(dataDir));
+  } catch {
+  }
+}, 5 * 6e4);
+periodicDispatchTimer.unref();

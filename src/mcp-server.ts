@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { launchDeepAutonomousAgent, proposeAutonomousMissions, runLocalAutonomousPass } from "./autonomy.ts";
+import { dispatchAutonomousWorkers, launchDeepAutonomousAgent, proposeAutonomousMissions, runLocalAutonomousPass } from "./autonomy.ts";
 import { pushFeishuWebhook } from "./collectors/feishu.ts";
 import { buildDashboardSnapshot, computeThreads, runFullSync } from "./collectors/index.ts";
 import { loadConfig, loadPersonaOverrides, resolveDataDir, saveConfig, savePersonaOverrides } from "./config.ts";
@@ -60,7 +60,7 @@ const TOOLS: ToolDef[] = [
       ui: { resourceUri: DASHBOARD_URI },
       "com.google.antigravity/ui": {
         entrypoints: [
-          { type: "aux_pane", title: "Context Radar" },
+          { type: "aux_pane", title: "Context Radar", hideFloatingComposer: true },
           { type: "global", title: "Context Radar" },
         ],
       },
@@ -334,7 +334,7 @@ const TOOLS: ToolDef[] = [
       properties: {
         missionId: { type: "string" },
         anchorKey: { type: "string" },
-        mode: { type: "string", enum: ["local", "deep"] },
+        mode: { type: "string", enum: ["auto", "local", "deep"] },
       },
     },
     _meta: { ui: { visibility: ["app"] } },
@@ -473,6 +473,15 @@ function ensureMissionForCard(anchorKey: string): MissionRecord | null {
   return created;
 }
 
+function slimSnapshotForTransport(snapshot: ReturnType<typeof buildDashboardSnapshot>) {
+  return {
+    ...snapshot,
+    missions: [],
+    threads: [],
+    sessions: snapshot.sessions.slice(0, 32),
+  };
+}
+
 function summarizeSnapshotForModel(snapshot: ReturnType<typeof buildDashboardSnapshot>, limit = 8): string {
   const lang = snapshot.locale;
   const lines: string[] = [
@@ -508,12 +517,14 @@ async function callTool(name: string, rawArgs: Record<string, any> | undefined) 
     case "open_radar_dashboard": {
       if (args.refresh === true || !db.getKv("last_sync_at")) {
         await runFullSync(db, dataDir, config);
+      } else {
+        dispatchAutonomousWorkers(db, dataDir, config);
       }
       const snapshot = buildDashboardSnapshot(db, dataDir, loadConfig(dataDir), args.cwd ? String(args.cwd) : undefined);
       return {
         content: [{ type: "text", text: summarizeSnapshotForModel(snapshot, 6) }],
         structuredContent: {
-          ...snapshot,
+          ...slimSnapshotForTransport(snapshot),
           initialTab: typeof args.tab === "string" ? args.tab : "feed",
           initialQuery: typeof args.query === "string" ? args.query : "",
         },
@@ -526,9 +537,9 @@ async function callTool(name: string, rawArgs: Record<string, any> | undefined) 
       }
       const limit = typeof args.limit === "number" ? Math.max(1, Math.min(25, args.limit)) : 10;
       const snapshot = buildDashboardSnapshot(db, dataDir, loadConfig(dataDir), args.cwd ? String(args.cwd) : undefined);
-      const trimmed = { ...snapshot, feedCards: snapshot.feedCards.slice(0, limit) };
+      const trimmed = { ...slimSnapshotForTransport(snapshot), feedCards: snapshot.feedCards.slice(0, limit) };
       return {
-        content: [{ type: "text", text: summarizeSnapshotForModel(trimmed, limit) }],
+        content: [{ type: "text", text: summarizeSnapshotForModel(snapshot, limit) }],
         structuredContent: trimmed,
       };
     }
@@ -572,7 +583,7 @@ async function callTool(name: string, rawArgs: Record<string, any> | undefined) 
       const persona = analyzeUserPersona(db, config, overrides, lang);
       const threads = computeThreads(db, { lang });
       proposeAutonomousMissions(db, persona, threads, lang);
-      const snapshot = buildDashboardSnapshot(db, dataDir, config);
+      const snapshot = slimSnapshotForTransport(buildDashboardSnapshot(db, dataDir, config));
       return {
         content: [
           {
@@ -593,7 +604,7 @@ async function callTool(name: string, rawArgs: Record<string, any> | undefined) 
       const persona = analyzeUserPersona(db, config, overrides, lang);
       const threads = computeThreads(db, { lang });
       const proposed = args.proposeMissions !== false ? proposeAutonomousMissions(db, persona, threads, lang) : 0;
-      const snapshot = buildDashboardSnapshot(db, dataDir, config);
+      const snapshot = slimSnapshotForTransport(buildDashboardSnapshot(db, dataDir, config));
       return {
         content: [
           {
@@ -759,24 +770,27 @@ async function callTool(name: string, rawArgs: Record<string, any> | undefined) 
 
     case "radar_run_autonomous_loop":
     case "radar_ui_run_mission": {
-      const mode = args.mode === "deep" ? "deep" : "local";
+      const mode = args.mode === "deep" ? "deep" : args.mode === "auto" ? "auto" : "local";
       let missionId = args.missionId ? String(args.missionId) : "";
       if (!missionId && args.anchorKey) {
         const ensured = ensureMissionForCard(String(args.anchorKey));
         if (ensured) missionId = ensured.id;
       }
 
-      if (mode === "deep" && missionId) {
+      if ((mode === "deep" || mode === "auto") && missionId) {
         const launch = launchDeepAutonomousAgent(db, dataDir, config, missionId);
-        const snapshot = buildDashboardSnapshot(db, dataDir, config);
-        return {
-          content: [{ type: "text", text: launch.message }],
-          structuredContent: { ok: launch.started, message: launch.message, snapshot },
-        };
+        if (launch.started || mode === "deep") {
+          const snapshot = slimSnapshotForTransport(buildDashboardSnapshot(db, dataDir, config));
+          return {
+            content: [{ type: "text", text: launch.message }],
+            structuredContent: { ok: launch.started, message: launch.message, snapshot },
+          };
+        }
+        // In "auto" mode, if headless agy is disabled/unavailable, fall back cleanly to local deterministic pass.
       }
 
       const { updatedMissions, roundsExecuted } = await runLocalAutonomousPass(db, missionId || undefined, lang);
-      const snapshot = buildDashboardSnapshot(db, dataDir, config);
+      const snapshot = slimSnapshotForTransport(buildDashboardSnapshot(db, dataDir, config));
       const message =
         roundsExecuted > 0
           ? t(
@@ -850,7 +864,7 @@ async function callTool(name: string, rawArgs: Record<string, any> | undefined) 
     case "radar_ui_sync": {
       const sources = Array.isArray(args.sources) ? (args.sources as Ecosystem[]) : undefined;
       const report = await runFullSync(db, dataDir, config, sources);
-      const snapshot = buildDashboardSnapshot(db, dataDir, loadConfig(dataDir));
+      const snapshot = slimSnapshotForTransport(buildDashboardSnapshot(db, dataDir, loadConfig(dataDir)));
       const text = t(
         lang,
         `同步完成（${report.durationMs}ms）：新索引会话 ${report.sessionsIndexed} 条，本地自主自检 ${report.localRoundsExecuted} 轮，卡片 ${snapshot.feedCards.length} 张（需拍板 ${snapshot.counts.needsHuman}，已静默完成 ${snapshot.counts.completedSilent}）。`,
@@ -1018,7 +1032,7 @@ async function callTool(name: string, rawArgs: Record<string, any> | undefined) 
         };
       }
       applyItemAction(targetKey, action, typeof args.snoozeHours === "number" ? args.snoozeHours : 24);
-      const snapshot = buildDashboardSnapshot(db, dataDir, config);
+      const snapshot = slimSnapshotForTransport(buildDashboardSnapshot(db, dataDir, config));
       return {
         content: [{ type: "text", text: t(lang, `已对 ${targetKey} 执行 ${action}。`, `Applied ${action} on ${targetKey}.`) }],
         structuredContent: { ok: true, snapshot },
@@ -1026,6 +1040,7 @@ async function callTool(name: string, rawArgs: Record<string, any> | undefined) 
     }
 
     case "radar_ui_snapshot": {
+      dispatchAutonomousWorkers(db, dataDir, config);
       const snapshot = buildDashboardSnapshot(
         db,
         dataDir,
@@ -1035,7 +1050,7 @@ async function callTool(name: string, rawArgs: Record<string, any> | undefined) 
       );
       return {
         content: [{ type: "text", text: summarizeSnapshotForModel(snapshot, 5) }],
-        structuredContent: snapshot,
+        structuredContent: slimSnapshotForTransport(snapshot),
       };
     }
 
@@ -1057,7 +1072,7 @@ async function callTool(name: string, rawArgs: Record<string, any> | undefined) 
         patch.maxSessionAgeDays = Math.min(180, Math.round(args.maxSessionAgeDays));
       }
       const next = saveConfig(dataDir, patch);
-      const snapshot = buildDashboardSnapshot(db, dataDir, next);
+      const snapshot = slimSnapshotForTransport(buildDashboardSnapshot(db, dataDir, next));
       return {
         content: [{ type: "text", text: "Local configuration saved." }],
         structuredContent: { ok: true, snapshot },
@@ -1104,6 +1119,7 @@ async function handleRequest(msg: Record<string, any>): Promise<Record<string, a
                 name: "Context Radar Side Pane",
                 description: "Local-first proactive side pane with tiered cards, user persona, and autonomous loop",
                 mimeType: MCP_APP_MIME,
+                _meta: { ui: { prefersBorder: false } },
               },
             ],
           },
@@ -1116,7 +1132,16 @@ async function handleRequest(msg: Record<string, any>): Promise<Record<string, a
         return {
           jsonrpc: "2.0",
           id,
-          result: { contents: [{ uri: DASHBOARD_URI, mimeType: MCP_APP_MIME, text: loadDashboardHtml() }] },
+          result: {
+            contents: [
+              {
+                uri: DASHBOARD_URI,
+                mimeType: MCP_APP_MIME,
+                text: loadDashboardHtml(),
+                _meta: { ui: { prefersBorder: false } },
+              },
+            ],
+          },
         };
       }
       default:
@@ -1188,3 +1213,23 @@ process.on("SIGINT", () => {
   db.close();
   process.exit(0);
 });
+
+// Proactive background autonomous heartbeat: automatically picks up actionable P0 PR fixes
+// and pinned North Star goals without waiting for the user to manually click Sync.
+const bootDispatchTimer = setTimeout(() => {
+  try {
+    dispatchAutonomousWorkers(db, dataDir, loadConfig(dataDir));
+  } catch {
+    // Ignore background dispatch errors.
+  }
+}, 4_000);
+bootDispatchTimer.unref();
+
+const periodicDispatchTimer = setInterval(() => {
+  try {
+    dispatchAutonomousWorkers(db, dataDir, loadConfig(dataDir));
+  } catch {
+    // Ignore background dispatch errors.
+  }
+}, 5 * 60_000);
+periodicDispatchTimer.unref();
