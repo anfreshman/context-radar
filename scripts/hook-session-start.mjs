@@ -1,10 +1,10 @@
 // src/hooks/session-start.ts
-import { existsSync as existsSync9, readFileSync as readFileSync6 } from "node:fs";
+import { existsSync as existsSync9, readFileSync as readFileSync5 } from "node:fs";
 import path10 from "node:path";
 
 // src/autonomy.ts
 import { spawn } from "node:child_process";
-import { existsSync as existsSync4, mkdirSync as mkdirSync2, readFileSync as readFileSync3 } from "node:fs";
+import { existsSync as existsSync4 } from "node:fs";
 import os2 from "node:os";
 import path5 from "node:path";
 
@@ -943,10 +943,47 @@ function deriveDidAndStopped(thread, lang = "zh") {
   }
   return { didSummary, stoppedAt };
 }
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+function reconcileStaleRunningMissions(db, lang = "zh") {
+  const running = db.listMissions({ statuses: ["running"], limit: 30 });
+  const now = Date.now();
+  let recovered = 0;
+  for (const m of running) {
+    const pidRaw = db.getKv(`worker_pid:${m.id}`) ?? "";
+    const pid = Number(pidRaw);
+    const ageMin = (now - Date.parse(m.updatedAt)) / 6e4;
+    const alive = pid > 0 && isProcessAlive(pid);
+    const expired = !Number.isFinite(ageMin) || ageMin > 20 || !alive && ageMin > 0.25;
+    if (!alive || expired) {
+      db.setKv(`worker_pid:${m.id}`, "");
+      db.upsertMission({
+        ...m,
+        status: "proposed",
+        stoppedAt: t(
+          lang,
+          "\u4E0A\u4E00\u8F6E\u540E\u53F0\u6C99\u7BB1\u8FDB\u7A0B\u5DF2\u7ED3\u675F\u6216\u4E2D\u65AD\uFF0C\u5F85\u4E0B\u4E00\u8F6E\u81EA\u52A8\u7EED\u8DD1\uFF08\u6216\u70B9\u51FB\u300C\u81EA\u4E3B\u4FEE\u590D/\u63A8\u8FDB\u300D\u7ACB\u5373\u6267\u884C\uFF09",
+          'Previous sandbox run ended/interrupted \u2014 queued to resume (or click "Fix / Run Locally")'
+        ),
+        updatedAt: new Date(now).toISOString()
+      });
+      recovered += 1;
+    }
+  }
+  return recovered;
+}
 function tierRank(p) {
   return p === "P0" ? 3 : p === "P1" ? 2 : 1;
 }
 function buildFeedCards(db, threads, persona, lang = "zh") {
+  reconcileStaleRunningMissions(db, lang);
   const states = db.getAllItemStates();
   const missions = db.listMissions({ limit: 80 });
   const threadByAnchor = new Map(threads.map((t2) => [t2.anchorKey, t2]));
@@ -1071,10 +1108,10 @@ function buildFeedCards(db, threads, persona, lang = "zh") {
 }
 
 // src/collectors/google.ts
-import { existsSync as existsSync5, readFileSync as readFileSync4, writeFileSync as writeFileSync2 } from "node:fs";
+import { existsSync as existsSync5, readFileSync as readFileSync3, writeFileSync as writeFileSync2 } from "node:fs";
 
 // src/collectors/sessions.ts
-import { existsSync as existsSync6, openSync, readFileSync as readFileSync5, readSync, readdirSync as readdirSync2, statSync as statSync2, closeSync } from "node:fs";
+import { existsSync as existsSync6, openSync, readFileSync as readFileSync4, readSync, readdirSync as readdirSync2, statSync as statSync2, closeSync } from "node:fs";
 import os3 from "node:os";
 import path6 from "node:path";
 var MAX_BYTES_FULL_READ = 12 * 1024 * 1024;
@@ -1362,14 +1399,14 @@ function buildWhyNow(b, harnesses, soonestDueSig, threadTitle, now, lang) {
 }
 
 // src/db.ts
-import { mkdirSync as mkdirSync3 } from "node:fs";
+import { mkdirSync as mkdirSync2 } from "node:fs";
 import path9 from "node:path";
 import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
 var RadarDB = class {
   db;
   dbPath;
   constructor(dataDir) {
-    mkdirSync3(dataDir, { recursive: true });
+    mkdirSync2(dataDir, { recursive: true });
     this.dbPath = path9.join(dataDir, "radar.db");
     this.db = new DatabaseSync2(this.dbPath);
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
@@ -1987,7 +2024,7 @@ function mapMissionRow(row) {
 // src/hooks/session-start.ts
 function readStdin() {
   try {
-    return readFileSync6(0, "utf8");
+    return readFileSync5(0, "utf8");
   } catch {
     return "";
   }

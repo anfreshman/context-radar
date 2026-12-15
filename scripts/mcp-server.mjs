@@ -1,10 +1,10 @@
 // src/mcp-server.ts
-import { existsSync as existsSync9, readFileSync as readFileSync6 } from "node:fs";
+import { existsSync as existsSync9, readFileSync as readFileSync5 } from "node:fs";
 import path10 from "node:path";
 
 // src/autonomy.ts
 import { spawn } from "node:child_process";
-import { existsSync as existsSync4, mkdirSync as mkdirSync2, readFileSync as readFileSync3 } from "node:fs";
+import { existsSync as existsSync4 } from "node:fs";
 import os2 from "node:os";
 import path5 from "node:path";
 
@@ -1429,6 +1429,52 @@ async function runLocalAutonomousPass(db2, missionId, lang = "zh") {
   }
   return { updatedMissions, roundsExecuted };
 }
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+function resolveWorkerRunnerScript() {
+  const candidates = [
+    path5.join(import.meta.dirname, "worker-runner.mjs"),
+    path5.resolve(import.meta.dirname, "../scripts/worker-runner.mjs")
+  ];
+  for (const c of candidates) {
+    if (existsSync4(c)) return c;
+  }
+  return null;
+}
+function reconcileStaleRunningMissions(db2, lang = "zh") {
+  const running = db2.listMissions({ statuses: ["running"], limit: 30 });
+  const now = Date.now();
+  let recovered = 0;
+  for (const m of running) {
+    const pidRaw = db2.getKv(`worker_pid:${m.id}`) ?? "";
+    const pid = Number(pidRaw);
+    const ageMin = (now - Date.parse(m.updatedAt)) / 6e4;
+    const alive = pid > 0 && isProcessAlive(pid);
+    const expired = !Number.isFinite(ageMin) || ageMin > 20 || !alive && ageMin > 0.25;
+    if (!alive || expired) {
+      db2.setKv(`worker_pid:${m.id}`, "");
+      db2.upsertMission({
+        ...m,
+        status: "proposed",
+        stoppedAt: t(
+          lang,
+          "\u4E0A\u4E00\u8F6E\u540E\u53F0\u6C99\u7BB1\u8FDB\u7A0B\u5DF2\u7ED3\u675F\u6216\u4E2D\u65AD\uFF0C\u5F85\u4E0B\u4E00\u8F6E\u81EA\u52A8\u7EED\u8DD1\uFF08\u6216\u70B9\u51FB\u300C\u81EA\u4E3B\u4FEE\u590D/\u63A8\u8FDB\u300D\u7ACB\u5373\u6267\u884C\uFF09",
+          'Previous sandbox run ended/interrupted \u2014 queued to resume (or click "Fix / Run Locally")'
+        ),
+        updatedAt: new Date(now).toISOString()
+      });
+      recovered += 1;
+    }
+  }
+  return recovered;
+}
 function launchDeepAutonomousAgent(db2, dataDir2, config, missionId) {
   const lang = resolveLocale(config.language);
   const mission = db2.getMission(missionId);
@@ -1450,6 +1496,13 @@ function launchDeepAutonomousAgent(db2, dataDir2, config, missionId) {
       message: t(lang, "\u672A\u68C0\u6D4B\u5230 agy CLI\uFF0C\u5DF2\u6539\u7528\u5BF9\u8BDD\u5185\u81EA\u4E3B\u6267\u884C\u3002", "agy CLI not found on PATH; use in-chat autonomy instead.")
     };
   }
+  const runnerScript = resolveWorkerRunnerScript();
+  if (!runnerScript) {
+    return {
+      started: false,
+      message: t(lang, "\u672A\u627E\u5230 worker-runner.mjs\uFF0C\u8BF7\u91CD\u65B0\u6784\u5EFA\u63D2\u4EF6\u3002", "worker-runner.mjs not found; rebuild the plugin.")
+    };
+  }
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   db2.upsertMission({
     ...mission,
@@ -1463,114 +1516,23 @@ function launchDeepAutonomousAgent(db2, dataDir2, config, missionId) {
     updatedAt: nowIso
   });
   db2.setKv(`last_auto_dispatch:${mission.id}`, nowIso);
-  const logsDir = path5.join(dataDir2, "logs");
-  try {
-    mkdirSync2(logsDir, { recursive: true });
-  } catch {
-  }
-  const safeFile = mission.id.replace(/[^a-zA-Z0-9_-]/g, "_");
-  const logFile = path5.join(logsDir, `${safeFile}.log`);
-  const isPrMission = Boolean(mission.url && /github\.com\/[^/]+\/[^/]+\/pull\/\d+/i.test(mission.url));
-  const taskDirective = isPrMission ? [
-    `TASK EXECUTION PLAYBOOK (GitHub PR \u2014 DO THE REAL LOCAL WORK FIRST):`,
-    `- Inspect full PR comments, reviews, checks, and diff using read-only \`gh pr view\` / \`gh pr diff\`.`,
-    `- If the PR has merge conflicts, failing CI, or requested code changes and a local checkout exists (${mission.cwd || "check workspace"}), ACTUALLY fix the code / resolve conflicts locally and run the repo's build/typecheck/tests across multiple rounds until passing.`,
-    `- If the reviewer asked to improve/de-noise the PR description or reply to a review comment, ACTUALLY read the diff and draft the concise, crisp, human-written PR body or reply locally, saving the exact ready-to-apply preview in \`externalAction.preview\` (and the exact \`gh pr edit\` / \`git push\` command in \`commandHint\`).`,
-    `- ONLY call \`radar_mission_finish(status="needs_human", ...)\` AFTER local fixes/drafts/tests are genuinely completed and ready for final 1-click push or PR edit.`,
-    `- If the PR turns out to need zero action (e.g., bot false positive, already merged, or purely waiting on upstream maintainer), call \`radar_mission_finish(status="completed_silent", ...)\`.`
-  ] : [
-    `TASK EXECUTION PLAYBOOK (Local Workspace / Feature Iteration \u2014 DO THE REAL LOCAL WORK):`,
-    `- Inspect the repository (${mission.cwd || "(no cwd)"}) git diff, status, tests, and recent context.`,
-    `- Autonomously perform safe local work: fix failing tests/type errors, resolve bugs, refine code/docs, or iterate on the aligned feature locally.`,
-    `- Run typecheck / build / unit tests and iterate across multiple rounds until local verification is clean.`,
-    `- If the task is 100% resolved locally with no external side-effect needed, call \`radar_mission_finish(status="completed_silent", ...)\`.`,
-    `- ONLY call \`radar_mission_finish(status="needs_human", ...)\` when local implementation & verification are finished and ready for an external step (git push / submit PR / publish / send message), with the concrete diff/summary preview.`
-  ];
-  const prompt = [
-    `You are Context Radar's local-only autonomous execution engine (output language: ${lang === "zh" ? "\u7B80\u4F53\u4E2D\u6587" : "English"}).`,
-    `DO NOT stop prematurely after merely identifying a problem \u2014 ACTUALLY solve, fix, draft, and verify everything locally first!`,
-    ``,
-    `MISSION:`,
-    `- Mission ID: ${mission.id}`,
-    `- Title: ${mission.title}`,
-    `- Aligned North Star Goal: ${mission.alignedGoal} (${mission.alignmentScore}%)`,
-    `- Working Directory: ${mission.cwd || "(none)"}`,
-    `- Repo / Link: ${mission.repo || mission.url || "(none)"}`,
-    `- Done so far: ${mission.didSummary}`,
-    `- Previous state: ${mission.stoppedAt}`,
-    ``,
-    ...taskDirective,
-    ``,
-    `STRICT RED LINES (NEVER VIOLATE):`,
-    `1. NEVER execute external side effects: NO \`git push\`, NO \`gh pr edit\` / \`gh pr comment\` / \`gh pr create\` / \`gh pr merge\`, NO sending Feishu/emails, NO publishing packages/artifacts, NO placing orders/payments.`,
-    `2. NEVER upload any user code, transcripts, or personal data to external services.`,
-    ``,
-    `REPORTING PROTOCOL:`,
-    `1. Log each real investigation/fix/test round via \`radar_mission_log_step(missionId="${mission.id}", ...)\`.`,
-    `2. Always finish by calling \`radar_mission_finish(missionId="${mission.id}", ...)\` with a concrete \`didSummary\` (what you ACTUALLY fixed/verified/drafted) and \`stoppedAt\` (either silently resolved, or ready for the final external approval step).`
-  ].join("\n");
-  const args = [
-    ...agy.prefixArgs,
-    "-p",
-    prompt,
-    "--sandbox",
-    "--mode",
-    "accept-edits",
-    "--effort",
-    "medium",
-    "--print-timeout",
-    "10m",
-    "--log-file",
-    logFile
-  ];
-  if (mission.cwd && existsSync4(mission.cwd)) {
-    args.push("--add-dir", mission.cwd);
-  }
-  const child = spawn(agy.file, args, {
-    cwd: mission.cwd && existsSync4(mission.cwd) ? mission.cwd : void 0,
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true,
-    env: {
-      ...process.env,
-      CONTEXT_RADAR_DATA_DIR: dataDir2,
-      CONTEXT_RADAR_INSIDE_WORKER: "1"
-    }
-  });
-  child.on("exit", (code) => {
-    try {
-      const latest = db2.getMission(mission.id);
-      if (!latest || latest.status !== "running") return;
-      let tailNote = "";
-      if (existsSync4(logFile)) {
-        const rawLog = readFileSync3(logFile, "utf8");
-        const lastLine = rawLog.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(-3).join(" ");
-        tailNote = sanitizeForStorage(stripMarkdownNoise(lastLine, 120));
+  const child = spawn(
+    process.execPath,
+    ["--disable-warning=ExperimentalWarning", runnerScript, "--mission-id", mission.id, "--data-dir", dataDir2],
+    {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+      env: {
+        ...process.env,
+        CONTEXT_RADAR_DATA_DIR: dataDir2,
+        CONTEXT_RADAR_INSIDE_WORKER: "1"
       }
-      db2.appendMissionIteration(
-        mission.id,
-        {
-          hypothesis: t(lang, "\u786E\u8BA4\u540E\u53F0\u6C99\u7BB1\u81EA\u4E3B\u6267\u884C\u9000\u51FA\u72B6\u6001", "Verify sandboxed autonomous worker completion"),
-          action: t(lang, "\u672C\u5730\u6C99\u7BB1\u81EA\u4E3B\u6267\u884C\u7ED3\u675F", "Sandboxed autonomous run exited"),
-          finding: tailNote || t(
-            lang,
-            `\u540E\u53F0\u6C99\u7BB1\u8FDB\u7A0B\u5DF2\u9000\u51FA\uFF08exit=${code ?? "unknown"}\uFF09\uFF0C\u672A\u5199\u5165\u6700\u7EC8\u5B8C\u6210\u72B6\u6001`,
-            `Sandboxed worker exited (code=${code ?? "unknown"}) without calling radar_mission_finish`
-          ),
-          decision: "continue"
-        },
-        {
-          status: "proposed",
-          stoppedAt: t(
-            lang,
-            "\u672C\u8F6E\u6C99\u7BB1\u6267\u884C\u5DF2\u7ED3\u675F\uFF0C\u53EF\u70B9\u300C\u81EA\u4E3B\u4FEE\u590D\u300D\u7EE7\u7EED\u4E0B\u4E00\u8F6E\u6216\u70B9\u300C\u5BF9\u8BDD\u300D\u5207\u5165\u534F\u540C",
-            'Sandbox round ended \u2014 click "Fix Locally" to retry or "Chat" to collaborate'
-          )
-        }
-      );
-    } catch {
     }
-  });
+  );
+  if (child.pid) {
+    db2.setKv(`worker_pid:${mission.id}`, String(child.pid));
+  }
   child.unref();
   return {
     started: true,
@@ -1582,6 +1544,8 @@ function launchDeepAutonomousAgent(db2, dataDir2, config, missionId) {
   };
 }
 function dispatchAutonomousWorkers(db2, dataDir2, config, options = {}) {
+  const lang = resolveLocale(config.language);
+  reconcileStaleRunningMissions(db2, lang);
   if (!config.autonomousHeadlessEnabled) return 0;
   if (process.env.CONTEXT_RADAR_INSIDE_WORKER === "1" || process.env.CONTEXT_RADAR_DISABLE_AUTO_DISPATCH === "1" || process.env.NODE_TEST_CONTEXT) {
     return 0;
@@ -1589,22 +1553,12 @@ function dispatchAutonomousWorkers(db2, dataDir2, config, options = {}) {
   const normTmp = path5.resolve(os2.tmpdir()).toLowerCase();
   const normData = path5.resolve(dataDir2).toLowerCase();
   if (normData.startsWith(normTmp)) return 0;
-  if (!resolveCommand("agy")) return 0;
+  if (!resolveCommand("agy") || !resolveWorkerRunnerScript()) return 0;
   const maxConcurrent = options.maxConcurrent ?? 2;
   const cooldownHours = options.cooldownHours ?? 6;
   const allMissions = db2.listMissions({ limit: 40 });
   const now = Date.now();
-  let activeRunning = 0;
-  for (const m of allMissions) {
-    if (m.status === "running") {
-      const mins = (now - Date.parse(m.updatedAt)) / 6e4;
-      if (Number.isFinite(mins) && mins > 15) {
-        db2.upsertMission({ ...m, status: "proposed", updatedAt: new Date(now).toISOString() });
-      } else {
-        activeRunning += 1;
-      }
-    }
-  }
+  const activeRunning = allMissions.filter((m) => m.status === "running").length;
   const slots = Math.max(0, maxConcurrent - activeRunning);
   if (slots === 0) return 0;
   const candidates = allMissions.filter((m) => m.status === "proposed").filter((m) => {
@@ -1625,6 +1579,7 @@ function tierRank(p) {
   return p === "P0" ? 3 : p === "P1" ? 2 : 1;
 }
 function buildFeedCards(db2, threads, persona, lang = "zh") {
+  reconcileStaleRunningMissions(db2, lang);
   const states = db2.getAllItemStates();
   const missions = db2.listMissions({ limit: 80 });
   const threadByAnchor = new Map(threads.map((t2) => [t2.anchorKey, t2]));
@@ -2245,13 +2200,13 @@ async function collectGithub(db2, config, langOverride) {
 }
 
 // src/collectors/google.ts
-import { existsSync as existsSync5, readFileSync as readFileSync4, writeFileSync as writeFileSync2 } from "node:fs";
+import { existsSync as existsSync5, readFileSync as readFileSync3, writeFileSync as writeFileSync2 } from "node:fs";
 async function getValidGoogleToken(dataDir2, config) {
   const file = googleTokenPath(dataDir2);
   if (!existsSync5(file)) return null;
   let tokens;
   try {
-    tokens = JSON.parse(readFileSync4(file, "utf8"));
+    tokens = JSON.parse(readFileSync3(file, "utf8"));
   } catch {
     return null;
   }
@@ -2563,7 +2518,7 @@ function dedupeById(items) {
 }
 
 // src/collectors/sessions.ts
-import { existsSync as existsSync6, openSync, readFileSync as readFileSync5, readSync, readdirSync as readdirSync2, statSync as statSync2, closeSync } from "node:fs";
+import { existsSync as existsSync6, openSync, readFileSync as readFileSync4, readSync, readdirSync as readdirSync2, statSync as statSync2, closeSync } from "node:fs";
 import os3 from "node:os";
 import path6 from "node:path";
 var MAX_BYTES_FULL_READ = 12 * 1024 * 1024;
@@ -2571,7 +2526,7 @@ var MAX_TURNS_STORED = 48;
 var MAX_TURN_LEN = 1800;
 function readBoundedUtf8(filePath, size) {
   if (size <= MAX_BYTES_FULL_READ) {
-    return readFileSync5(filePath, "utf8");
+    return readFileSync4(filePath, "utf8");
   }
   const headBytes = 96 * 1024;
   const tailBytes = 2 * 1024 * 1024;
@@ -3785,14 +3740,14 @@ function ensureAllConnectorsListed(existing, lang) {
 }
 
 // src/db.ts
-import { mkdirSync as mkdirSync3 } from "node:fs";
+import { mkdirSync as mkdirSync2 } from "node:fs";
 import path9 from "node:path";
 import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
 var RadarDB = class {
   db;
   dbPath;
   constructor(dataDir2) {
-    mkdirSync3(dataDir2, { recursive: true });
+    mkdirSync2(dataDir2, { recursive: true });
     this.dbPath = path9.join(dataDir2, "radar.db");
     this.db = new DatabaseSync2(this.dbPath);
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
@@ -4424,7 +4379,7 @@ function loadDashboardHtml() {
     path10.resolve(import.meta.dirname, "../scripts/dashboard.html")
   ].filter(Boolean);
   for (const file of candidates) {
-    if (existsSync9(file)) return readFileSync6(file, "utf8");
+    if (existsSync9(file)) return readFileSync5(file, "utf8");
   }
   return "<!doctype html><html><body><h3>Context Radar dashboard.html not built. Run npm run build.</h3></body></html>";
 }

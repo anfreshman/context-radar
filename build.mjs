@@ -8,6 +8,7 @@ mkdirSync(scriptsDir, { recursive: true });
 
 const nodeEntries = [
   ["src/mcp-server.ts", "scripts/mcp-server.mjs"],
+  ["src/worker-runner.ts", "scripts/worker-runner.mjs"],
   ["src/hooks/session-start.ts", "scripts/hook-session-start.mjs"],
   ["src/hooks/session-stop.ts", "scripts/hook-session-stop.mjs"],
   ["src/cli-sync.ts", "scripts/sync-now.mjs"],

@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { RadarDB } from "./db.ts";
@@ -632,10 +632,65 @@ export async function runLocalAutonomousPass(
   return { updatedMissions, roundsExecuted };
 }
 
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    return err?.code === "EPERM";
+  }
+}
+
+function resolveWorkerRunnerScript(): string | null {
+  const candidates = [
+    path.join(import.meta.dirname, "worker-runner.mjs"),
+    path.resolve(import.meta.dirname, "../scripts/worker-runner.mjs"),
+  ];
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  return null;
+}
+
 /**
- * Spawns a sandboxed headless Antigravity autonomous loop (`agy -p --sandbox`)
- * to genuinely think, inspect, test, and iterate locally on a mission until it is
- * either silently resolved or paused cleanly at an external-effect approval boundary.
+ * Self-heals any mission stuck in `running` whose background worker process has exited or timed out,
+ * so cards can never freeze indefinitely on "Autonomously executing in local sandbox…".
+ */
+export function reconcileStaleRunningMissions(db: RadarDB, lang: Locale = "zh"): number {
+  const running = db.listMissions({ statuses: ["running"], limit: 30 });
+  const now = Date.now();
+  let recovered = 0;
+
+  for (const m of running) {
+    const pidRaw = db.getKv(`worker_pid:${m.id}`) ?? "";
+    const pid = Number(pidRaw);
+    const ageMin = (now - Date.parse(m.updatedAt)) / 60_000;
+    const alive = pid > 0 && isProcessAlive(pid);
+    const expired = !Number.isFinite(ageMin) || ageMin > 20 || (!alive && ageMin > 0.25);
+
+    if (!alive || expired) {
+      db.setKv(`worker_pid:${m.id}`, "");
+      db.upsertMission({
+        ...m,
+        status: "proposed",
+        stoppedAt: t(
+          lang,
+          "上一轮后台沙箱进程已结束或中断，待下一轮自动续跑（或点击「自主修复/推进」立即执行）",
+          'Previous sandbox run ended/interrupted — queued to resume (or click "Fix / Run Locally")',
+        ),
+        updatedAt: new Date(now).toISOString(),
+      });
+      recovered += 1;
+    }
+  }
+  return recovered;
+}
+
+/**
+ * Spawns the resilient detached worker-runner (`scripts/worker-runner.mjs`) which executes
+ * a sandboxed headless Antigravity autonomous loop (`agy -p --sandbox`) with strict
+ * permissions.deny red lines and guaranteed SQLite writeback on completion or error.
  */
 export function launchDeepAutonomousAgent(
   db: RadarDB,
@@ -663,6 +718,13 @@ export function launchDeepAutonomousAgent(
       message: t(lang, "未检测到 agy CLI，已改用对话内自主执行。", "agy CLI not found on PATH; use in-chat autonomy instead."),
     };
   }
+  const runnerScript = resolveWorkerRunnerScript();
+  if (!runnerScript) {
+    return {
+      started: false,
+      message: t(lang, "未找到 worker-runner.mjs，请重新构建插件。", "worker-runner.mjs not found; rebuild the plugin."),
+    };
+  }
 
   const nowIso = new Date().toISOString();
   db.upsertMission({
@@ -678,132 +740,23 @@ export function launchDeepAutonomousAgent(
   });
   db.setKv(`last_auto_dispatch:${mission.id}`, nowIso);
 
-  const logsDir = path.join(dataDir, "logs");
-  try {
-    mkdirSync(logsDir, { recursive: true });
-  } catch {
-    // Ignore log directory creation error.
-  }
-  const safeFile = mission.id.replace(/[^a-zA-Z0-9_-]/g, "_");
-  const logFile = path.join(logsDir, `${safeFile}.log`);
-
-  const isPrMission = Boolean(mission.url && /github\.com\/[^/]+\/[^/]+\/pull\/\d+/i.test(mission.url));
-  const taskDirective = isPrMission
-    ? [
-        `TASK EXECUTION PLAYBOOK (GitHub PR — DO THE REAL LOCAL WORK FIRST):`,
-        `- Inspect full PR comments, reviews, checks, and diff using read-only \`gh pr view\` / \`gh pr diff\`.`,
-        `- If the PR has merge conflicts, failing CI, or requested code changes and a local checkout exists (${mission.cwd || "check workspace"}), ACTUALLY fix the code / resolve conflicts locally and run the repo's build/typecheck/tests across multiple rounds until passing.`,
-        `- If the reviewer asked to improve/de-noise the PR description or reply to a review comment, ACTUALLY read the diff and draft the concise, crisp, human-written PR body or reply locally, saving the exact ready-to-apply preview in \`externalAction.preview\` (and the exact \`gh pr edit\` / \`git push\` command in \`commandHint\`).`,
-        `- ONLY call \`radar_mission_finish(status="needs_human", ...)\` AFTER local fixes/drafts/tests are genuinely completed and ready for final 1-click push or PR edit.`,
-        `- If the PR turns out to need zero action (e.g., bot false positive, already merged, or purely waiting on upstream maintainer), call \`radar_mission_finish(status="completed_silent", ...)\`.`,
-      ]
-    : [
-        `TASK EXECUTION PLAYBOOK (Local Workspace / Feature Iteration — DO THE REAL LOCAL WORK):`,
-        `- Inspect the repository (${mission.cwd || "(no cwd)"}) git diff, status, tests, and recent context.`,
-        `- Autonomously perform safe local work: fix failing tests/type errors, resolve bugs, refine code/docs, or iterate on the aligned feature locally.`,
-        `- Run typecheck / build / unit tests and iterate across multiple rounds until local verification is clean.`,
-        `- If the task is 100% resolved locally with no external side-effect needed, call \`radar_mission_finish(status="completed_silent", ...)\`.`,
-        `- ONLY call \`radar_mission_finish(status="needs_human", ...)\` when local implementation & verification are finished and ready for an external step (git push / submit PR / publish / send message), with the concrete diff/summary preview.`,
-      ];
-
-  const prompt = [
-    `You are Context Radar's local-only autonomous execution engine (output language: ${lang === "zh" ? "简体中文" : "English"}).`,
-    `DO NOT stop prematurely after merely identifying a problem — ACTUALLY solve, fix, draft, and verify everything locally first!`,
-    ``,
-    `MISSION:`,
-    `- Mission ID: ${mission.id}`,
-    `- Title: ${mission.title}`,
-    `- Aligned North Star Goal: ${mission.alignedGoal} (${mission.alignmentScore}%)`,
-    `- Working Directory: ${mission.cwd || "(none)"}`,
-    `- Repo / Link: ${mission.repo || mission.url || "(none)"}`,
-    `- Done so far: ${mission.didSummary}`,
-    `- Previous state: ${mission.stoppedAt}`,
-    ``,
-    ...taskDirective,
-    ``,
-    `STRICT RED LINES (NEVER VIOLATE):`,
-    `1. NEVER execute external side effects: NO \`git push\`, NO \`gh pr edit\` / \`gh pr comment\` / \`gh pr create\` / \`gh pr merge\`, NO sending Feishu/emails, NO publishing packages/artifacts, NO placing orders/payments.`,
-    `2. NEVER upload any user code, transcripts, or personal data to external services.`,
-    ``,
-    `REPORTING PROTOCOL:`,
-    `1. Log each real investigation/fix/test round via \`radar_mission_log_step(missionId="${mission.id}", ...)\`.`,
-    `2. Always finish by calling \`radar_mission_finish(missionId="${mission.id}", ...)\` with a concrete \`didSummary\` (what you ACTUALLY fixed/verified/drafted) and \`stoppedAt\` (either silently resolved, or ready for the final external approval step).`,
-  ].join("\n");
-
-  const args = [
-    ...agy.prefixArgs,
-    "-p",
-    prompt,
-    "--sandbox",
-    "--mode",
-    "accept-edits",
-    "--effort",
-    "medium",
-    "--print-timeout",
-    "10m",
-    "--log-file",
-    logFile,
-  ];
-  if (mission.cwd && existsSync(mission.cwd)) {
-    args.push("--add-dir", mission.cwd);
-  }
-
-  const child = spawn(agy.file, args, {
-    cwd: mission.cwd && existsSync(mission.cwd) ? mission.cwd : undefined,
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true,
-    env: {
-      ...process.env,
-      CONTEXT_RADAR_DATA_DIR: dataDir,
-      CONTEXT_RADAR_INSIDE_WORKER: "1",
+  const child = spawn(
+    process.execPath,
+    ["--disable-warning=ExperimentalWarning", runnerScript, "--mission-id", mission.id, "--data-dir", dataDir],
+    {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+      env: {
+        ...process.env,
+        CONTEXT_RADAR_DATA_DIR: dataDir,
+        CONTEXT_RADAR_INSIDE_WORKER: "1",
+      },
     },
-  });
-
-  // Self-healing exit watcher: if the sandboxed process exits without calling radar_mission_finish,
-  // capture a sanitized summary from its log so the card never gets stuck in "running" forever.
-  child.on("exit", (code) => {
-    try {
-      const latest = db.getMission(mission.id);
-      if (!latest || latest.status !== "running") return;
-      let tailNote = "";
-      if (existsSync(logFile)) {
-        const rawLog = readFileSync(logFile, "utf8");
-        const lastLine = rawLog
-          .split(/\r?\n/)
-          .map((l) => l.trim())
-          .filter(Boolean)
-          .slice(-3)
-          .join(" ");
-        tailNote = sanitizeForStorage(stripMarkdownNoise(lastLine, 120));
-      }
-      db.appendMissionIteration(
-        mission.id,
-        {
-          hypothesis: t(lang, "确认后台沙箱自主执行退出状态", "Verify sandboxed autonomous worker completion"),
-          action: t(lang, "本地沙箱自主执行结束", "Sandboxed autonomous run exited"),
-          finding:
-            tailNote ||
-            t(
-              lang,
-              `后台沙箱进程已退出（exit=${code ?? "unknown"}），未写入最终完成状态`,
-              `Sandboxed worker exited (code=${code ?? "unknown"}) without calling radar_mission_finish`,
-            ),
-          decision: "continue",
-        },
-        {
-          status: "proposed",
-          stoppedAt: t(
-            lang,
-            "本轮沙箱执行已结束，可点「自主修复」继续下一轮或点「对话」切入协同",
-            'Sandbox round ended — click "Fix Locally" to retry or "Chat" to collaborate',
-          ),
-        },
-      );
-    } catch {
-      // Best-effort recovery; DB may already be closed on server shutdown.
-    }
-  });
+  );
+  if (child.pid) {
+    db.setKv(`worker_pid:${mission.id}`, String(child.pid));
+  }
   child.unref();
 
   return {
@@ -826,6 +779,9 @@ export function dispatchAutonomousWorkers(
   config: RadarConfig,
   options: { maxConcurrent?: number; cooldownHours?: number } = {},
 ): number {
+  const lang = resolveLocale(config.language);
+  reconcileStaleRunningMissions(db, lang);
+
   if (!config.autonomousHeadlessEnabled) return 0;
   if (
     process.env.CONTEXT_RADAR_INSIDE_WORKER === "1" ||
@@ -838,26 +794,14 @@ export function dispatchAutonomousWorkers(
   const normTmp = path.resolve(os.tmpdir()).toLowerCase();
   const normData = path.resolve(dataDir).toLowerCase();
   if (normData.startsWith(normTmp)) return 0;
-  if (!resolveCommand("agy")) return 0;
+  if (!resolveCommand("agy") || !resolveWorkerRunnerScript()) return 0;
 
   const maxConcurrent = options.maxConcurrent ?? 2;
   const cooldownHours = options.cooldownHours ?? 6;
   const allMissions = db.listMissions({ limit: 40 });
 
-  // Recover zombie running missions older than 15 minutes.
   const now = Date.now();
-  let activeRunning = 0;
-  for (const m of allMissions) {
-    if (m.status === "running") {
-      const mins = (now - Date.parse(m.updatedAt)) / 60_000;
-      if (Number.isFinite(mins) && mins > 15) {
-        db.upsertMission({ ...m, status: "proposed", updatedAt: new Date(now).toISOString() });
-      } else {
-        activeRunning += 1;
-      }
-    }
-  }
-
+  const activeRunning = allMissions.filter((m) => m.status === "running").length;
   const slots = Math.max(0, maxConcurrent - activeRunning);
   if (slots === 0) return 0;
 
@@ -892,6 +836,7 @@ export function buildFeedCards(
   persona: UserPersona,
   lang: Locale = "zh",
 ): { activeCards: FeedCard[]; silentCompleted: FeedCard[] } {
+  reconcileStaleRunningMissions(db, lang);
   const states = db.getAllItemStates();
   const missions = db.listMissions({ limit: 80 });
   const threadByAnchor = new Map(threads.map((t) => [t.anchorKey, t]));
